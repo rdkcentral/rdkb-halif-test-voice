@@ -1,0 +1,2864 @@
+# Copyright 2026 RDK Management
+# Licensed under the Apache License, Version 2.0.
+# You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
+"""TelcoVoice L1 API tests with API/category-local case identifiers.
+
+Fixed initialization inputs are declared at their test decorators. Parameter-
+driven inputs come from the TelcoVoice HAL JSON profile. Case_ID values
+are local identifiers, independent of any spreadsheet serial or row order.
+Shared boundary inputs include intentional duplicate and symbolic candidates.
+
+dmcli readability is NOT evidence of HAL writability. Implementation-dependent
+writes require either an exact entry in l1_writable_parameters in the telcovoice
+DUT options or the --allow-dut-state-changes command-line flag, which approves
+every setter target that has a getter record in the HAL profile (so it can be
+snapshotted and restored); a valid write to an approved parameter is then
+expected to succeed (0).
+l1_expected_status may override that, keyed by the exact parameter name (stable)
+or by the legacy "API/category/Case_ID" identity (positional, fragile). Approved
+parameter writes are snapshotted and restored, even when an assertion fails.
+Unsupported pointer, fault-injection, and event-fixture contracts remain
+individually visible skips.
+"""
+import ctypes
+import errno
+import json
+import re
+import shlex
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import dataclass, field as data_field
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[3]
+if __name__ == "__main__":
+    # Direct script use (see `main` at the end of this file): the DUT tooling
+    # commands run outside pytest, so bootstrap what tests/conftest.py does.
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from framework.core.configuration import configure, create_settings
+    configure(create_settings())
+
+from framework.core.configuration import configure, create_settings, get_settings
+from framework.core.core import load_profile, profile_parameters
+from configs import telcovoice_settings as compat
+from framework.raft.execution import expand_aliases, field, parse_api_list, run
+from framework.reports.reporting import emit
+
+# No module-wide raft marker: the DUT cases request the raft_env fixture, which
+# the framework treats as the DUT trigger, so the offline sections at the end
+# of this module run without a DUT.
+pytestmark = [pytest.mark.component("telcovoice"), pytest.mark.L1]
+
+COMPONENT = "telcovoice"
+STATIC_APIS = {
+    "TelcoVoiceMgrHal_Init", "TelcoVoiceMgrHal_GetVoiceServices",
+    "TelcoVoiceMgrHal_GetInitData", "TelcoVoiceMgrHal_InitData",
+}
+REGISTRATION = get_settings().components[COMPONENT]
+OPTIONS = REGISTRATION.options
+VS = OPTIONS["voice_service_index"]
+PREFIX = f"Device.Services.VoiceService.{VS}."
+ACTION_PARAMETERS = frozenset("Device.Services.VoiceService.1." + name for name in (
+    "X_RDK_FactoryReset",
+    "SIP.Network.1.X_RDK-Central_COM_NetworkDisconnect",
+    "POTS.FXS.1.DiagTests.DiagnosticsState", "POTS.FXS.1.DiagTests.TestSelector",
+    "Terminal.1.DiagTests.DiagnosticsState", "Terminal.1.DiagTests.TestSelector",
+))
+GET = "TelcoVoiceHal_GetSingleParameter"
+SET = "TelcoVoiceMgrHal_SetParam"
+TYPED = {
+    "bool": (SET + "Bool", "bValue", 0),
+    "int": (SET + "Int", "iValue", 1),
+    "uint": (SET + "ULong", "uValue", 2),
+    "string": (SET + "String", "sValue", 3),
+}
+API_COUNTS = {
+    "TelcoVoiceMgrHal_Init": 1,
+    "TelcoVoiceMgrHal_GetVoiceServices": 1,
+    "TelcoVoiceMgrHal_GetInitData": 1,
+    "TelcoVoiceMgrHal_InitData": 2,
+    SET: 5, SET + "String": 10, SET + "Bool": 2,
+    SET + "ULong": 0, SET + "Int": 0, GET: 441,  # updated from CASES below
+    "TelcoVoiceMgrHal_GetCallLogData": 4,
+    "TelcoVoiceHal_GetCallLogStats": 4, "TelcoVoiceHal_GetLineStats": 4,
+    "TelcoVoiceMgrHal_AddCallCtrlOutMap": 4,
+    "TelcoVoiceMgrHal_AddCallCtrlNumberingPlan": 4,
+    "TelcoVoiceMgrHal_DelParam": 4, "TelcoVoiceMgrHal_SetLinkUp": 5,
+    "TelcoVoiceMgrHal_GetCapabilities": 2,
+    "TelcoVoiceMgrHal_GetVoiceProfile": 2,
+    "TelcoVoiceMgrHal_GetPhyInterface": 2,
+    "TelcoVoiceMgrHal_EventSubscribe": 7,
+    "eventcb_FirewallRuleData": 4, "TelcoVoiceMgrHal_SendJsonRequest": 8,
+}
+
+def _local_records(profile, api, category):
+    records = profile[api][category]["cases"]
+    ids = [case["Case_ID"] for case in records]
+    if any(type(number) is not int or number < 1 for number in ids) or len(set(ids)) != len(ids):
+        raise ValueError(f"{api}/{category}: Case_ID must be positive and unique")
+    if api != SET and ids != list(range(1, len(ids) + 1)):
+        raise ValueError(f"{api}/{category}: Case_ID must be sequential from 1")
+    return records
+
+
+def _resolve_inputs(value, index):
+    """Resolve nested input placeholders, preserving numeric service indexes."""
+    if isinstance(value, dict):
+        return {key: _resolve_inputs(item, index) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_resolve_inputs(item, index) for item in value]
+    if isinstance(value, str):
+        return index if value == "$vs" else value.replace("$vs", str(index))
+    return value
+
+
+def _load_inputs():
+    profile = _resolve_inputs(load_profile(REGISTRATION.profile, {}), VS)
+    for api, section in profile.items():
+        if api in API_COUNTS and api not in STATIC_APIS:
+            name_key = "name" if api == GET else "HalName" if api in {
+                entry[0] for entry in TYPED.values()
+            } else None
+            if name_key:
+                prefix = PREFIX if api == GET else "Device.Services.VoiceService.1."
+                for category in ("valid", "invalid"):
+                    for record in section[category]["cases"]:
+                        name = record["parameters"][name_key]
+                        if isinstance(name, str) and not name.startswith("Device."):
+                            record["parameters"][name_key] = prefix + name
+            profile_parameters(profile, {
+                "section": api, "groups": ["valid", "invalid"],
+                "inputs": {column: column for column in section["columns"]},
+            })
+            for category in ("valid", "invalid"):
+                _local_records(profile, api, category)
+    return profile
+
+
+PROFILE = _load_inputs()
+# Shared test candidates belong to the test, not to a second profile schema.
+INPUTS = {
+    "string_variants": ["", "TEST", None, "OVERLONG"],
+    "bool_variants": [1, 0],
+    "int_variants": [0, 1, -1, 2147483647],
+    "uint_variants": [0, 1, 4294967295],
+    "int_min": -2147483648,
+    "ulong_max": "ULONG_MAX",
+    "exact_json_requests": {
+        "empty_object": {},
+        "unknown_action_only": {"action": "unknownAction"},
+    },
+}
+
+
+def _inventory(profile=None, *, setters=False, category="valid"):
+    """Read flat API rows; getter type/value fields are fixtures, not inputs."""
+    profile = PROFILE if profile is None else profile
+    rows = []
+    groups = [(kind, api, "HalName", key) for kind, (api, key, _) in TYPED.items()]
+    if not setters:
+        groups = [(None, GET, "name", "value")]
+    for kind, api, name_key, key in groups:
+        records = _local_records(profile, api, category)
+        for case in records:
+            parameters = case["parameters"]
+            name, value = parameters[name_key], parameters[key]
+            prefix = "Device.Services.VoiceService.1." if setters else PREFIX
+            if not isinstance(name, str) or not name.startswith(prefix):
+                raise ValueError(f"Invalid HAL parameter name: {name!r}")
+            row_kind = kind
+            if not setters:
+                type_id = parameters["type"]
+                if type(type_id) is not int or type_id not in range(4):
+                    raise ValueError(f"Invalid getter type: {name}")
+                row_kind = next(k for k, entry in TYPED.items() if entry[2] == type_id)
+            if row_kind == "string":
+                if not isinstance(value, str):
+                    raise ValueError(f"Invalid string baseline: {name}")
+                observed = value
+            elif row_kind == "bool":
+                if type(value) is not int or value not in (0, 1):
+                    raise ValueError(f"Invalid boolean baseline: {name}")
+                observed = "true" if value else "false"
+            else:
+                if type(value) is not int or (row_kind == "uint" and value < 0):
+                    raise ValueError(f"Invalid numeric baseline: {name}")
+                observed = str(value)
+            rows.append({
+                "name": name[len(prefix):], "type": row_kind, "observed": observed,
+            })
+    if len({row["name"] for row in rows}) != len(rows):
+        raise ValueError("Expected unique TelcoVoice parameter names")
+    return tuple(rows)
+
+
+INVENTORY = _inventory()
+_writable_rows = _inventory(setters=True)
+# Typed setter invalid rows: names the DUT rejected on a same-value
+# setParameters write (moved there by `reclassify-setters`, see `main` below).
+# They stay metadata-writable (so static generic cases remain valid inputs)
+# but every write to them is expected to be rejected (-1) without state change.
+_rejected_rows = _inventory(setters=True, category="invalid")
+DUT_REJECTED_SETTERS = frozenset(
+    "Device.Services.VoiceService.1." + row["name"] for row in _rejected_rows
+)
+CONFIRMED_WRITABLE_PARAMETERS = frozenset(
+    "Device.Services.VoiceService.1." + row["name"]
+    for row in _writable_rows + _rejected_rows
+)
+if DUT_REJECTED_SETTERS & {"Device.Services.VoiceService.1." + r["name"] for r in _writable_rows}:
+    raise ValueError("A setter name is listed in both the valid and invalid typed groups")
+_seed_names = ("Alias", "X_RDK_DisableLoopCurrentUntilRegistered", "X_RDK_BoundIfName")
+_writable_by_name = {row["name"]: row for row in _writable_rows}
+_getter_names = {row["name"] for row in INVENTORY}
+# A seed is only a setter target while the DUT still reports its getter as
+# supported (valid getter record); unsupported names live in the invalid group.
+_original_setters = tuple(
+    _writable_by_name[name] for name in _seed_names
+    if name in _writable_by_name and name in _getter_names
+)
+_original_names = {row["name"] for row in _original_setters}
+SETTER_INVENTORY = _original_setters + tuple(
+    row for row in INVENTORY
+    if PREFIX + row["name"] in CONFIRMED_WRITABLE_PARAMETERS
+    and row["name"] not in _original_names
+)
+if not {PREFIX + row["name"] for row in SETTER_INVENTORY} <= CONFIRMED_WRITABLE_PARAMETERS:
+    raise ValueError("Setter inventory contains an unconfirmed writable target")
+if not {row["name"] for row in SETTER_INVENTORY} <= {row["name"] for row in INVENTORY}:
+    raise ValueError("Setter targets require independent getter records")
+for _category in ("valid", "invalid"):
+    if any(record["parameters"]["pName"] not in CONFIRMED_WRITABLE_PARAMETERS
+           for record in _local_records(PROFILE, SET, _category)):
+        raise ValueError("Generic setter contains an unconfirmed writable target")
+
+
+def _inputs(api, category, case_id):
+    """Select a fixed JSON input by its API/category-local Case_ID."""
+    records = _local_records(PROFILE, api, category)
+    matches = [case for case in records if case["Case_ID"] == case_id]
+    if len(matches) != 1:
+        raise ValueError(f"{api}/{category}/{case_id}: expected one JSON input")
+    if api == GET:
+        return {"name": matches[0]["parameters"]["name"]}
+    return dict(matches[0]["parameters"])
+
+
+@dataclass(frozen=True)
+class Case:
+    case_id: int
+    api: str
+    label: str
+    parameters: dict = data_field(default_factory=dict)
+    expected: object = None
+    category: str = "valid"
+    kind: str = "call"
+    dm_type: str = ""
+    output_pointer: object = None
+    reason: str = ""
+    # Where the request inputs come from: "dynamic" (JSON profile), "static"
+    # (literals in this script) or "mixed" (JSON target, script candidate value).
+    source: str = "static"
+
+    @property
+    def identity(self):
+        return f"{self.api}/{self.category}/{self.case_id}"
+
+
+PROFILE_NAME = str(REGISTRATION.profile)
+SOURCE_LABELS = {
+    "dynamic": f"dynamic | inputs taken from the JSON profile {PROFILE_NAME}",
+    "static": "static | inputs hard-coded in the test script",
+    "mixed": (f"mixed | target name/observed value from {PROFILE_NAME}, "
+              "candidate value hard-coded in the test script"),
+}
+
+
+def announce_source(source):
+    """Report on the console whether the case inputs are dynamic or static."""
+    emit("SOURCE", SOURCE_LABELS[source])
+
+
+def _build_cases():
+    cases = []
+    local_ids = Counter()
+    input_ids = Counter()
+
+    def add(api, label, parameters=None, expected=None, category="valid", case_id=None,
+            source=None, **kwargs):
+        scope = (api, category)
+        local_ids[scope] += 1
+        if parameters is None:
+            input_ids[scope] += 1
+            parameters = _inputs(api, category, input_ids[scope])
+            source = "dynamic"
+        elif source is None:
+            source = "static"
+        cases.append(Case(case_id if case_id is not None else local_ids[scope],
+                          api, label, parameters, expected, category, source=source,
+                          **kwargs))
+
+    generic_labels = {
+        "valid": {1: ("generic-bool", "bool"), 4: ("generic-string", "string")},
+        "invalid": {4: ("invalid-type", "string"), 5: ("NULL-value", "string"),
+                    6: ("mismatched-type", "string")},
+    }
+    for category in ("valid", "invalid"):
+        for record in _local_records(PROFILE, SET, category):
+            case_id = record["Case_ID"]
+            label, kind = generic_labels[category][case_id]
+            rejected = (category == "valid"
+                        and record["parameters"]["pName"] in DUT_REJECTED_SETTERS)
+            add(SET, label, dict(record["parameters"]), category=category,
+                case_id=case_id,
+                expected=-1 if category == "invalid" or rejected else None,
+                kind="rejected-write" if rejected else "write",
+                dm_type=kind, source="dynamic")
+
+    generic_names = {
+        record["parameters"]["pName"]
+        for record in _local_records(PROFILE, SET, "valid")
+    }
+    next_generic_id = max(
+        record["Case_ID"] for record in _local_records(PROFILE, SET, "valid")
+    ) + 1
+    for row in SETTER_INVENTORY:
+        name = PREFIX + row["name"]
+        if name in generic_names:
+            continue
+        add(SET, f"generic-{row['name']}", {
+            "pName": name, "pType": TYPED[row["type"]][2],
+            "pValue": row["observed"],
+        }, case_id=next_generic_id, kind="write", dm_type=row["type"], source="dynamic")
+        next_generic_id += 1
+
+    # Numeric candidates retain ordered deduplication and symbolic duplicates.
+    for row in SETTER_INVENTORY:
+        kind, name = row["type"], PREFIX + row["name"]
+        api, key, _ = TYPED[kind]
+        if kind == "string":
+            labels = ("empty", "representative", "NULL-value", "overlong")
+            candidates = [("observed", row["observed"]), *zip(labels, INPUTS["string_variants"])]
+        elif kind == "bool":
+            candidates = list(zip(("TRUE", "FALSE"), INPUTS["bool_variants"]))
+        else:
+            values = [int(row["observed"]), *INPUTS[kind + "_variants"]]
+            candidates = [(str(value), value) for value in dict.fromkeys(values)]
+            candidates.append(("INT_MIN", INPUTS["int_min"]) if kind == "int"
+                              else ("ULONG_MAX", INPUTS["ulong_max"]))
+        for label, value in candidates:
+            add(api, f"{row['name']}-{label}", {"HalName": name, key: value},
+                expected=-1 if label == "NULL-value" else None,
+                category="invalid" if label in ("NULL-value", "overlong") else "valid",
+                kind="overlong" if label == "overlong" else "write", dm_type=kind,
+                source="dynamic" if label == "observed" else "mixed")
+    # Setter names the DUT rejected on a same-value write (typed invalid
+    # group, `reclassify-setters` command below): writing the observed
+    # value back must be rejected (-1); the readback proves no state change.
+    next_generic_invalid_id = max(
+        record["Case_ID"] for record in _local_records(PROFILE, SET, "invalid")
+    ) + 1
+    for row in _rejected_rows:
+        kind, name = row["type"], PREFIX + row["name"]
+        api, key, type_id = TYPED[kind]
+        value = (row["observed"] if kind == "string"
+                 else 1 if row["observed"] == "true" else 0 if kind == "bool"
+                 else int(row["observed"]))
+        add(api, f"unsupported-{row['name']}", {"HalName": name, key: value},
+            expected=-1, category="invalid", kind="rejected-write", dm_type=kind,
+            source="dynamic")
+        add(SET, f"generic-unsupported-{row['name']}", {
+            "pName": name, "pType": type_id, "pValue": row["observed"],
+        }, expected=-1, category="invalid", case_id=next_generic_invalid_id,
+            kind="rejected-write", dm_type=kind, source="dynamic")
+        next_generic_invalid_id += 1
+    for row in INVENTORY:
+        add(GET, row["name"], {"name": PREFIX + row["name"]},
+            expected=0, kind="read", dm_type=row["type"], source="dynamic")
+    add(GET, "NULL-struct", expected=-1, category="invalid", output_pointer="NULL_PARAM")
+    add(GET, "NULL-name-member", {}, expected=-1, category="invalid",
+        reason="hal_param_t.name is a fixed C array, not a nullable pointer")
+    add(GET, "unknown-parameter", expected=-1, category="invalid")
+    add(GET, "nonexistent-instance", expected=-1, category="invalid")
+    # Getter names the DUT reported as NOT_SUPPORTED (moved to the invalid
+    # group by the `reclassify-getters` command below) must be rejected (-1).
+    for record in _local_records(PROFILE, GET, "invalid"):
+        parameters = record["parameters"]
+        if parameters.get("type") is None:
+            continue  # hand-written NULL/unknown/nonexistent inputs above
+        dm_type = next(k for k, entry in TYPED.items() if entry[2] == parameters["type"])
+        add(GET, "unsupported-" + parameters["name"][len(PREFIX):],
+            {"name": parameters["name"]}, expected=-1, category="invalid",
+            kind="read", dm_type=dm_type, source="dynamic")
+
+    api = "TelcoVoiceMgrHal_GetCallLogData"
+    # GetCallLogData(handle, ParamName): telcovoice_compat reads ParamName via
+    # getParameters; a NULL handle is the nullOutput contract.
+    for label in ("existing-path", "NULL-name", "unknown-name"):
+        add(api, label, category="valid" if label == "existing-path" else "invalid",
+            expected=0 if label == "existing-path" else -1)
+    add(api, "NULL-service", expected=-1, category="invalid")
+
+    for suffix in ("GetCallLogStats", "GetLineStats"):
+        api = "TelcoVoiceHal_" + suffix
+        add(api, "existing-path", expected=0)
+        add(api, "NULL-name", expected=-1, category="invalid")
+        add(api, "unknown-name", expected=-1, category="invalid")
+        add(api, "NULL-output", expected=-1, category="invalid", output_pointer="NULL_STATS")
+
+    for suffix in ("AddCallCtrlOutMap", "AddCallCtrlNumberingPlan"):
+        for label in ("valid-handles", "NULL-service", "NULL-instance", "NULL-list"):
+            # Driven through the dispatcher's addCallCtrl* operations, which
+            # own the ANSC_HANDLE objects on the DUT; gated by DML_APIS.
+            add("TelcoVoiceMgrHal_" + suffix, label,
+                expected=0 if label == "valid-handles" else -1,
+                category="valid" if label == "valid-handles" else "invalid")
+
+    api = "TelcoVoiceMgrHal_DelParam"
+    add(api, "existing-removable-object", {},
+        reason="json-hal exposes no delete action and the DUT inventory has no disposable "
+               "object to create and restore")
+    for label in ("NULL-path", "empty-path", "unknown-path"):
+        add(api, label, category="invalid", expected=-1)
+
+    for label in ("observed-IPv6", "NULL-DNS", "NULL-family", "NULL-WAN-IP", "unknown-instance"):
+        add("TelcoVoiceMgrHal_SetLinkUp", label,
+            category="valid" if label == "observed-IPv6" else "invalid",
+            expected=0 if label == "observed-IPv6" else -1)
+
+    # GetCapabilities/GetVoiceProfile(vsIndex, *output): translated by
+    # telcovoice_compat to getParameters subtree reads of Capabilities. and
+    # VoIPProfile. of that VoiceService; output null -> nullOutput.
+    for suffix in ("GetCapabilities", "GetVoiceProfile"):
+        for label in ("valid-output", "NULL-output"):
+            add("TelcoVoiceMgrHal_" + suffix, label,
+                category="invalid" if label == "NULL-output" else "valid",
+                expected=-1 if label == "NULL-output" else 0)
+
+    # GetPhyInterface(vsIndex, *output): translated by telcovoice_compat to a
+    # getParameters read of the v2 POTS.FXS.1 leaves of that VoiceService.
+    # The NULL-output variant is served by the dispatcher's nullOutput
+    # operation (status -1 / HAL operation failed without a json-hal
+    # exchange); it skips at CALL only when the flashed VL does not list it.
+    api = "TelcoVoiceMgrHal_GetPhyInterface"
+    add(api, "valid-output", expected=0)
+    add(api, "NULL-output", expected=-1, category="invalid")
+
+    api = "TelcoVoiceMgrHal_EventSubscribe"
+    for record in _local_records(PROFILE, api, "valid"):
+        parameters = record["parameters"]
+        # Write-class API: gated by --allow-dut-state-changes and writes_approved.
+        # Verifies the subscription is accepted (status 0); event delivery and
+        # callback content are covered by eventcb_FirewallRuleData / getEvents.
+        add(api, parameters["event_notification_type"], dict(parameters),
+            expected=0, source="dynamic")
+    for label in ("NULL-callback", "NULL-name", "invalid-notification"):
+        add(api, label, expected=-1, category="invalid")
+
+    api = "eventcb_FirewallRuleData"
+    # Opaque recorder input, NOT a schema-confirmed manager firewall event.
+    # Exercise nested JSON quoting and backslashes without applying DUT rules.
+    recorder_message = json.dumps({"recorder_probe": 'quoted "value" and \\path'},
+                                  separators=(",", ":"))
+    add(api, "recorder-escaped-JSON-actual-length",
+        {"msg": recorder_message, "len": len(recorder_message.encode("utf-8"))},
+        expected=0)
+    add(api, "NULL-message-zero-length", expected=0)
+    add(api, "malformed-JSON-actual-length", expected=0, category="invalid")
+    add(api, "recorder-JSON-negative-length",
+        {"msg": recorder_message, "len": -1}, expected=0, category="invalid")
+
+    api = "TelcoVoiceMgrHal_SendJsonRequest"
+    for record in _local_records(PROFILE, api, "valid"):
+        parameters = record["parameters"]
+        action = parameters["action"]
+        reason = ""
+        expected = None
+        if action in ("setParameters", "subscribeEvent"):
+            reason = "Requires action-specific schema and isolated mutation/subscription cleanup fixture"
+        elif action in ("getSchema", "getParameters", "getActiveSubscriptions"):
+            # Read-only json-hal actions: a served exchange is HAL success.
+            # Actions the deployed VL does not list are skipped by the compat
+            # layer at request time, never reported as failures.
+            expected = 0
+        add(api, action, dict(parameters), expected=expected, reason=reason, source="dynamic")
+    add(api, "NULL-jmsg", expected=-1, category="invalid")
+    add(api, "empty-object", dict(INPUTS["exact_json_requests"]["empty_object"]), category="invalid",
+        reason="IPC envelope builder cannot transmit an exact empty JSON object")
+    add(api, "unknown-action-only", dict(INPUTS["exact_json_requests"]["unknown_action_only"]), category="invalid",
+        reason="IPC envelope builder cannot transmit an exact action-only JSON object")
+
+    # Scalar restoration cannot undo action side effects.
+    from dataclasses import replace
+    return tuple(
+        replace(case, reason="Action parameter requires an isolated trigger/cleanup fixture")
+        if case.kind in ("write", "overlong")
+        and case.parameters.get("HalName", case.parameters.get("pName")) in ACTION_PARAMETERS
+        else case
+        for case in cases
+    )
+
+
+CASES = _build_cases()
+API_COUNTS.update(Counter(case.api for case in CASES))
+
+
+def _params(api=None):
+    """Select writable-only setter targets without renumbering JSON cases."""
+    for case in CASES:
+        if api is not None and case.api != api:
+            continue
+        if case.api in {SET, *(entry[0] for entry in TYPED.values())}:
+            name = case.parameters.get("HalName", case.parameters.get("pName"))
+            if name not in CONFIRMED_WRITABLE_PARAMETERS:
+                continue
+        marks = [pytest.mark.hal_case(api=case.api, case_type=case.category,
+                                      case_id=case.case_id, source=case.source)]
+        if case.reason:
+            marks.append(pytest.mark.skip(reason=case.reason))
+        yield pytest.param(
+            case,
+            id=f"{case.api}-{case.category}-{case.case_id:04d}-{case.label}",
+            marks=marks,
+        )
+
+
+def _text(output, key):
+    """Read exactly one output field, preserving spaces and empty values."""
+    matches = re.findall(rf"^{re.escape(key)}: ?([^\r\n]*)\r?$", output, re.MULTILINE)
+    assert len(matches) == 1, f"Expected one {key!r} field: {output!r}"
+    return matches[0]
+
+
+def _check(result, expected):
+    assert type(expected) is int and expected in (0, -1), "Expected one exact HAL status"
+    assert field(result["output"], "status") == expected, result
+    assert result["returncode"] == (0 if expected == 0 else 1), result
+    if expected == -1:
+        # A transport/parser failure is NOT evidence of HAL rejection.
+        assert _text(result["output"], "error") == "HAL operation failed", result
+    else:
+        assert not re.search(r"^error:", result["output"], re.MULTILINE), result
+
+
+def _write_target(case):
+    """Exact HAL parameter name mutated by a setter case (None for non-writes)."""
+    if case.kind not in ("write", "overlong"):
+        return None
+    return case.parameters.get("HalName", case.parameters.get("pName"))
+
+
+_APPROVED_WRITES = None
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _approved_writes(request):
+    """Resolve the approved write targets once per module.
+
+    The profile's l1_writable_parameters list is always honoured. With
+    --allow-dut-state-changes every parameter that has a getter record in the
+    HAL profile is approved as well, because only those can be snapshotted
+    before the write and restored afterwards by _restore_parameter().
+    """
+    global _APPROVED_WRITES
+    approved = OPTIONS.get("l1_writable_parameters", [])
+    assert isinstance(approved, list) and all(isinstance(item, str) for item in approved), (
+        "l1_writable_parameters must be an exact-name list; wildcards are not supported")
+    approved = set(approved)
+    if request.config.getoption("--allow-dut-state-changes"):
+        approved |= {PREFIX + row["name"] for row in INVENTORY}
+    _APPROVED_WRITES = frozenset(approved)
+    try:
+        yield _APPROVED_WRITES
+    finally:
+        _APPROVED_WRITES = None
+
+
+def _approved():
+    assert _APPROVED_WRITES is not None, "Write approvals are resolved by the _approved_writes fixture"
+    return _APPROVED_WRITES
+
+
+def _expected(case):
+    announce_source(case.source)
+    if case.reason:
+        pytest.skip(case.reason)
+    values = OPTIONS.get("l1_expected_status", {})
+    assert isinstance(values, dict), (
+        "l1_expected_status must map a parameter name or API/category/Case_ID to 0 or -1")
+    assert all(isinstance(key, str) and (key.count("/") == 2 or key.startswith("Device."))
+               for key in values), (
+        "Use exact parameter names or API/category/Case_ID keys in l1_expected_status; "
+        "global numeric keys are not supported")
+    target = _write_target(case)
+    configured = values.get(case.identity)
+    if configured is None and target is not None:
+        configured = values.get(target)
+    if case.expected is not None:
+        if configured is not None:
+            assert type(configured) is int and configured == case.expected, (
+                f"{case.identity}: cannot override a fixed contract ({case.expected})")
+        return case.expected
+    if configured is None and case.kind == "write" and case.category == "valid":
+        if target in _approved():
+            # Approval (profile list or --allow-dut-state-changes with a getter
+            # record) asserts that the HAL supports reversible writes to this
+            # name, so a valid write is expected to succeed unless the DUT
+            # options override it.
+            configured = 0
+    if configured is None:
+        pytest.skip(f"{case.identity}: approve {target or 'this case'} in l1_writable_parameters, "
+                    "run with --allow-dut-state-changes, or set a DUT-specific "
+                    "l1_expected_status (0 or -1)")
+    assert type(configured) is int and configured in (0, -1), (
+        f"{case.identity}: l1_expected_status must be the integer 0 or -1")
+    return configured
+
+
+def _json_safe(parameters):
+    """The deployed C parser rejects quotes, escapes, and control characters."""
+    for value in parameters.values():
+        if isinstance(value, str) and any(
+            char in '"\\' or ord(char) < 32 or ord(char) > 126 for char in value
+        ):
+            return False
+    return True
+
+
+def _request_kwargs(api, parameters, output_pointer=None):
+    """Prepare faithful transport inputs without executing the API."""
+    kwargs = {
+        "infra_recovery": False,
+        "timeout_seconds": OPTIONS.get(
+            "init_timeout_seconds" if api == "TelcoVoiceMgrHal_Init"
+            else "request_timeout_seconds", 150),
+    }
+    if output_pointer:
+        kwargs["output_pointer"] = output_pointer
+        # The CLI forbids mixing --json with named fields, including the
+        # dispatcher's --output-pointer selector. These pointer tests use
+        # nonempty string tokens, so send their inputs through field mode.
+        # Never turn a JSON null, empty string, or whitespace into a token.
+        if not all(isinstance(value, str) and value
+                   and not value.startswith("--")
+                   and not any(char.isspace() for char in value)
+                   and _json_safe({key: value})
+                   for key, value in parameters.items()):
+            pytest.skip("Pointer-test input cannot be represented faithfully by field transport")
+        kwargs["parameters"] = dict(parameters)
+        return kwargs
+    if api == "TelcoVoiceMgrHal_InitData":
+        # InitData is registered only in the dispatcher's named-field table.
+        kwargs["parameters"] = dict(parameters)
+        return kwargs
+    if parameters:
+        if parameters.get("uValue") == "ULONG_MAX":
+            # Resolve ULONG_MAX on the DUT, never using the controller's ABI.
+            kwargs["parameters"] = parameters
+        else:
+            # firewallRuleData uses the json-c dispatcher, not the legacy
+            # flat-string parser. Permit quoting/escapes for printable recorder
+            # messages only; retain the conservative guard for every other API.
+            recorder_json = (
+                api == "eventcb_FirewallRuleData"
+                and set(parameters) == {"msg", "len"}
+                and isinstance(parameters["msg"], str)
+                and all(32 <= ord(char) <= 126 for char in parameters["msg"])
+                and type(parameters["len"]) is int
+            )
+            if not _json_safe(parameters) and not recorder_json:
+                pytest.skip("Input cannot be represented faithfully by the deployed JSON adapter")
+            payload = json.dumps(parameters, separators=(",", ":"), ensure_ascii=True)
+            if len(payload.encode("utf-8")) > 3000:
+                pytest.skip("Input exceeds the conservative IPC payload budget; HAL not exercised")
+            kwargs["parameters_json"] = payload
+    return kwargs
+
+
+def _invoke(raft_env, api, parameters, output_pointer=None):
+    """Transport used by snapshot and restoration operations."""
+    return run(
+        COMPONENT, raft_env, api,
+        **_request_kwargs(api, parameters, output_pointer),
+    )
+
+
+def _read(raft_env, name, dm_type):
+    result = _invoke(raft_env, GET, {"name": name})
+    _check(result, 0)
+    assert _text(result["output"], "name") == name, result
+    assert field(result["output"], "type") == TYPED[dm_type][2], result
+    return _text(result["output"], "value")
+
+
+def _restore_value(value, dm_type):
+    if dm_type == "string":
+        return value
+    if dm_type == "bool":
+        assert value.lower() in ("true", "false", "0", "1"), "Invalid boolean snapshot"
+        return 1 if value.lower() in ("true", "1") else 0
+    number = int(value)
+    assert (-2147483648 <= number <= 2147483647) if dm_type == "int" else number >= 0
+    return number
+
+
+@contextmanager
+def _restore_parameter(raft_env, case, parameters):
+    """Approve and snapshot a known parameter, restoring it on every exit."""
+    name = parameters.get("HalName", parameters.get("pName"))
+    known = {PREFIX + row["name"] for row in INVENTORY}
+    if name not in known:
+        emit("RESTORE", f"none: {name} has no getter record in {PROFILE_NAME}; "
+             "the write cannot be snapshotted or restored", "warning")
+        yield
+        return
+
+    if case.kind == "rejected-write":
+        # The DUT rejected this setter in the live probe: no approval is
+        # needed because no state change is expected, and a restore write
+        # would be rejected too. Prove that by readback instead.
+        original = _read(raft_env, name, case.dm_type)
+        emit("RESTORE", f"readback-only: {name}={original!r}; the DUT is expected to "
+             "reject the write, leaving the value unchanged")
+        try:
+            yield
+        finally:
+            assert _read(raft_env, name, case.dm_type) == original, (
+                f"{case.identity}: rejected write changed {name}")
+            emit("RESTORE", f"done: {name} still {original!r} after the rejected write")
+        return
+
+    if name not in _approved():
+        emit("RESTORE", f"not armed: {name} is not listed in l1_writable_parameters "
+             "and --allow-dut-state-changes is not set", "warning")
+        pytest.skip(f"{case.identity}: approve reversible writes to {name} explicitly")
+    # This proves both snapshot readability and the runtime type before mutation.
+    original = _read(raft_env, name, case.dm_type)
+    restore_api, restore_key, _ = TYPED[case.dm_type]
+    restore = {"HalName": name, restore_key: _restore_value(original, case.dm_type)}
+    if not _json_safe(restore) or len(json.dumps(restore).encode("utf-8")) > 3000:
+        pytest.skip("Snapshot cannot be restored faithfully through the deployed adapter")
+    emit("RESTORE", f"armed: snapshot {name}={original!r}; restored via {restore_api} "
+         "with readback after the test")
+    try:
+        yield
+    finally:
+        # Restore even on unexpected HAL success/failure or assertion failure.
+        _check(_invoke(raft_env, restore_api, restore), 0)
+        assert _read(raft_env, name, case.dm_type) == original, (
+            f"{case.identity}: restoration readback mismatch for {name}")
+        emit("RESTORE", f"done: {name} restored to {original!r} and verified by readback")
+
+
+@pytest.mark.feature(name="init")
+@pytest.mark.parametrize("case_type, expected_status", [
+    pytest.param("valid", 0, marks=pytest.mark.hal_case(
+        api="TelcoVoiceMgrHal_Init", case_type="valid", case_id=1, source="static")),
+])
+def test_01_telcovoice_init(raft_env, case_type, expected_status):
+    """Call JSON HAL init; retain the legacy selector and write approval gate."""
+    announce_source("static")
+    emit("RESTORE", "none: init establishes the baseline state every later test relies on")
+    result = run(
+        COMPONENT, raft_env, "init",
+        **_request_kwargs("TelcoVoiceMgrHal_Init", {}),
+    )
+    _check(result, expected_status)
+
+
+@pytest.mark.feature(name="voice_services")
+@pytest.mark.parametrize("case_type, expected_status", [
+    pytest.param("valid", 0, marks=pytest.mark.hal_case(
+        api="TelcoVoiceMgrHal_GetVoiceServices", case_type="valid", case_id=1,
+        source="static")),
+])
+def test_02_telcovoice_get_voice_services(raft_env, case_type, expected_status):
+    """Call GetVoiceServices(void) and check its reported status."""
+    announce_source("static")
+    result = run(
+        COMPONENT, raft_env, "TelcoVoiceMgrHal_GetVoiceServices",
+        **_request_kwargs("TelcoVoiceMgrHal_GetVoiceServices", {}),
+    )
+    _check(result, expected_status)
+
+
+@pytest.mark.feature(name="init_data")
+@pytest.mark.parametrize("case_type, expected_status", [
+    pytest.param("valid", 0, marks=pytest.mark.hal_case(
+        api="TelcoVoiceMgrHal_GetInitData", case_type="valid", case_id=1, source="static")),
+])
+def test_03_telcovoice_get_init_data(raft_env, case_type, expected_status):
+    """Call GetInitData(void) and check its reported status."""
+    announce_source("static")
+    result = run(
+        COMPONENT, raft_env, "TelcoVoiceMgrHal_GetInitData",
+        **_request_kwargs("TelcoVoiceMgrHal_GetInitData", {}),
+    )
+    _check(result, expected_status)
+
+
+@pytest.mark.feature(name="init_data")
+@pytest.mark.parametrize("case_type, b_status, expected_status", [
+    pytest.param("valid", 1, 0, marks=pytest.mark.hal_case(
+        api="TelcoVoiceMgrHal_InitData", case_type="valid", case_id=1, source="static")),
+    pytest.param("valid", 0, 0, marks=pytest.mark.hal_case(
+        api="TelcoVoiceMgrHal_InitData", case_type="valid", case_id=2, source="static")),
+])
+def test_04_telcovoice_init_data(raft_env, case_type, b_status, expected_status):
+    """Pass only the declared bStatus Boolean input; retain the write gate.
+
+    bStatus=0 flags the HAL as de-initialised, so that case re-asserts
+    bStatus=1 afterwards (even when the assertion fails) to leave the
+    initialised baseline the rest of the suite depends on.
+    """
+    announce_source("static")
+    if b_status:
+        emit("RESTORE", "none: bStatus=1 re-asserts the initialised baseline state")
+    else:
+        emit("RESTORE", "armed: bStatus=1 is re-issued after the test to restore "
+             "the initialised baseline")
+    try:
+        result = run(
+            COMPONENT, raft_env, "TelcoVoiceMgrHal_InitData",
+            **_request_kwargs("TelcoVoiceMgrHal_InitData", {"bStatus": b_status}),
+        )
+        _check(result, expected_status)
+    finally:
+        if not b_status:
+            restored = run(
+                COMPONENT, raft_env, "TelcoVoiceMgrHal_InitData",
+                **_request_kwargs("TelcoVoiceMgrHal_InitData", {"bStatus": 1}),
+            )
+            _check(restored, 0)
+            emit("RESTORE", "done: InitData bStatus=1 re-asserted after bStatus=0")
+
+
+@pytest.mark.feature(name="parameters")
+@pytest.mark.parametrize("case", tuple(_params(SET)))
+def test_05_telcovoice_set_param(raft_env, case):
+    """Set a generic typed value and restore any known target parameter."""
+    expected = _expected(case)
+    parameters = dict(case.parameters)
+    with _restore_parameter(raft_env, case, parameters):
+        result = run(
+            COMPONENT, raft_env, "TelcoVoiceMgrHal_SetParam",
+            **_request_kwargs("TelcoVoiceMgrHal_SetParam", parameters),
+        )
+        _check(result, expected)
+
+
+@pytest.mark.feature(name="string_parameters")
+@pytest.mark.parametrize("case", tuple(_params(SET + "String")))
+def test_06_telcovoice_set_param_string(raft_env, case):
+    """Check string candidates, using only confirmed overlength boundaries."""
+    expected = _expected(case)
+    parameters = dict(case.parameters)
+    if case.kind == "overlong":
+        name = parameters["HalName"]
+        limits = OPTIONS.get("l1_string_limits", {})
+        assert isinstance(limits, dict), "l1_string_limits must map exact names to byte limits"
+        limit = limits.get(name)
+        if limit is None:
+            pytest.skip(f"{case.identity}: configure confirmed l1_string_limits[{name!r}]")
+        assert type(limit) is int and 0 <= limit <= 2048, "Unsupported string boundary"
+        parameters["sValue"] = "X" * (limit + 1)
+    with _restore_parameter(raft_env, case, parameters):
+        result = run(
+            COMPONENT, raft_env, "TelcoVoiceMgrHal_SetParamString",
+            **_request_kwargs("TelcoVoiceMgrHal_SetParamString", parameters),
+        )
+        _check(result, expected)
+
+
+@pytest.mark.feature(name="bool_parameters")
+@pytest.mark.parametrize("case", tuple(_params(SET + "Bool")))
+def test_07_telcovoice_set_param_bool(raft_env, case):
+    """Check boolean inputs with typed snapshot and restoration readback."""
+    expected = _expected(case)
+    parameters = dict(case.parameters)
+    with _restore_parameter(raft_env, case, parameters):
+        result = run(
+            COMPONENT, raft_env, "TelcoVoiceMgrHal_SetParamBool",
+            **_request_kwargs("TelcoVoiceMgrHal_SetParamBool", parameters),
+        )
+        _check(result, expected)
+
+
+@pytest.mark.feature(name="ulong_parameters")
+@pytest.mark.parametrize("case", tuple(_params(SET + "ULong")))
+def test_08_telcovoice_set_param_ulong(raft_env, case):
+    """Check unsigned boundaries, resolving symbolic ULONG_MAX on the DUT."""
+    expected = _expected(case)
+    parameters = dict(case.parameters)
+    with _restore_parameter(raft_env, case, parameters):
+        result = run(
+            COMPONENT, raft_env, "TelcoVoiceMgrHal_SetParamULong",
+            **_request_kwargs("TelcoVoiceMgrHal_SetParamULong", parameters),
+        )
+        _check(result, expected)
+
+
+@pytest.mark.feature(name="int_parameters")
+@pytest.mark.parametrize("case", tuple(_params(SET + "Int")))
+def test_09_telcovoice_set_param_int(raft_env, case):
+    """Check signed integer boundaries and restore the original typed value."""
+    expected = _expected(case)
+    parameters = dict(case.parameters)
+    with _restore_parameter(raft_env, case, parameters):
+        result = run(
+            COMPONENT, raft_env, "TelcoVoiceMgrHal_SetParamInt",
+            **_request_kwargs("TelcoVoiceMgrHal_SetParamInt", parameters),
+        )
+        _check(result, expected)
+
+
+@pytest.mark.feature(name="parameters")
+@pytest.mark.parametrize("case", tuple(_params(GET)))
+def test_10_telcovoice_get_single_parameter(raft_env, case):
+    """Validate status, returned name, runtime type, and one value field."""
+    expected = _expected(case)
+    result = run(
+        COMPONENT, raft_env, "TelcoVoiceHal_GetSingleParameter",
+        **_request_kwargs(
+            "TelcoVoiceHal_GetSingleParameter", case.parameters, case.output_pointer,
+        ),
+    )
+    _check(result, expected)
+    if case.category == "valid" and expected == 0:
+        response = result["output"]
+        assert _text(response, "name") == case.parameters["name"], result
+        assert field(response, "type") == TYPED[case.dm_type][2], result
+        # JSON baseline values are observations, not fixed-value oracles.
+        _text(response, "value")
+
+
+@pytest.mark.feature(name="call_log")
+@pytest.mark.parametrize("case", tuple(_params("TelcoVoiceMgrHal_GetCallLogData")))
+def test_11_telcovoice_get_call_log_data(raft_env, case):
+    """Check NULL-service rejection; live-handle cases need a DML fixture."""
+    expected = _expected(case)
+    result = run(
+        COMPONENT, raft_env, "TelcoVoiceMgrHal_GetCallLogData",
+        **_request_kwargs("TelcoVoiceMgrHal_GetCallLogData", case.parameters),
+    )
+    _check(result, expected)
+
+
+@pytest.mark.feature(name="call_log")
+@pytest.mark.parametrize("case", tuple(_params("TelcoVoiceHal_GetCallLogStats")))
+def test_12_telcovoice_get_call_log_stats(raft_env, case):
+    """Check invalid names and NULL statistics output; output decoding is gated."""
+    expected = _expected(case)
+    result = run(
+        COMPONENT, raft_env, "TelcoVoiceHal_GetCallLogStats",
+        **_request_kwargs(
+            "TelcoVoiceHal_GetCallLogStats", case.parameters, case.output_pointer,
+        ),
+    )
+    _check(result, expected)
+
+
+@pytest.mark.feature(name="line_stats")
+@pytest.mark.parametrize("case", tuple(_params("TelcoVoiceHal_GetLineStats")))
+def test_13_telcovoice_get_line_stats(raft_env, case):
+    """Check line-statistics rejection contracts and the NULL-output path."""
+    expected = _expected(case)
+    result = run(
+        COMPONENT, raft_env, "TelcoVoiceHal_GetLineStats",
+        **_request_kwargs(
+            "TelcoVoiceHal_GetLineStats", case.parameters, case.output_pointer,
+        ),
+    )
+    _check(result, expected)
+
+
+@pytest.mark.feature(name="call_control")
+@pytest.mark.parametrize("case", tuple(_params("TelcoVoiceMgrHal_AddCallCtrlOutMap")))
+def test_14_telcovoice_add_call_ctrl_out_map(raft_env, case):
+    """Keep handle combinations gated until an isolated DML fixture exists."""
+    expected = _expected(case)
+    result = run(
+        COMPONENT, raft_env, "TelcoVoiceMgrHal_AddCallCtrlOutMap",
+        **_request_kwargs("TelcoVoiceMgrHal_AddCallCtrlOutMap", case.parameters),
+    )
+    _check(result, expected)
+
+
+@pytest.mark.feature(name="call_control")
+@pytest.mark.parametrize("case", tuple(_params("TelcoVoiceMgrHal_AddCallCtrlNumberingPlan")))
+def test_15_telcovoice_add_call_ctrl_numbering_plan(raft_env, case):
+    """Keep numbering-plan mutations gated on live handles and cleanup support."""
+    expected = _expected(case)
+    result = run(
+        COMPONENT, raft_env, "TelcoVoiceMgrHal_AddCallCtrlNumberingPlan",
+        **_request_kwargs("TelcoVoiceMgrHal_AddCallCtrlNumberingPlan", case.parameters),
+    )
+    _check(result, expected)
+
+
+@pytest.mark.feature(name="parameters")
+@pytest.mark.parametrize("case", tuple(_params("TelcoVoiceMgrHal_DelParam")))
+def test_16_telcovoice_del_param(raft_env, case):
+    """Check invalid delete paths; real deletion requires a disposable object."""
+    expected = _expected(case)
+    result = run(
+        COMPONENT, raft_env, "TelcoVoiceMgrHal_DelParam",
+        **_request_kwargs("TelcoVoiceMgrHal_DelParam", case.parameters),
+    )
+    _check(result, expected)
+
+
+@pytest.mark.feature(name="link")
+@pytest.mark.parametrize("case", tuple(_params("TelcoVoiceMgrHal_SetLinkUp")))
+def test_17_telcovoice_set_link_up(raft_env, case):
+    """Exercise the native SDK call with a complete, verified state snapshot."""
+    expected = _expected(case)
+    # Resolve deployed capability before any mutation or fixture work.
+    try:
+        compat.build_command(REGISTRATION, case.api,
+                             parameters_json=json.dumps({
+                                 **case.parameters, "dns_server_address": None}))
+    except compat.UnsupportedByDeployedVL as exc:
+        pytest.skip(str(exc))
+    with _restore_link_state(raft_env) as original:
+        parameters = dict(case.parameters)
+        if parameters.get("dns_server_address") == "CONFIGURED_DNS":
+            parameters["dns_server_address"] = original["X_RDK_DnsServers"]
+        _check(_invoke(raft_env, case.api, parameters), expected)
+
+
+@contextmanager
+def _restore_link_state(raft_env):
+    """Snapshot before mutation; attempt every restore, enabling last.
+
+    Contract: rdkcentral/telco-voice-manager, main at
+    7192e3da17af1563459182395b1f54d3ee986e4c,
+    source/TR-181/middle_layer_src/telcovoicemgr_dml_hal.c, SetLinkUp.
+    The collection hook requires hardware/write approval and a DML build.
+    """
+    targets = (
+        ("X_RDK_DnsServers", "string"),
+        ("X_RDK_BoundIpAddr", "string"),
+        ("X_RDK_IpAddressFamily", "string"),
+        ("X_RDK_Enable", "uint"),
+    )
+    original = {leaf: _read(raft_env, PREFIX + leaf, kind)
+                for leaf, kind in targets}
+    restores = []
+    for leaf, kind in targets:
+        api, key, _ = TYPED[kind]
+        payload = {"HalName": PREFIX + leaf,
+                   key: _restore_value(original[leaf], kind)}
+        if not _json_safe(payload) or len(json.dumps(payload).encode("utf-8")) > 3000:
+            pytest.skip(f"Cannot faithfully restore link snapshot: {leaf}")
+        restores.append((leaf, kind, api, payload))
+    try:
+        yield original
+    finally:
+        errors = []
+        for leaf, kind, api, payload in restores:
+            try:
+                _check(_invoke(raft_env, api, payload), 0)
+            except (Exception, pytest.skip.Exception, pytest.fail.Exception) as exc:
+                errors.append(f"{leaf}: restore failed: {exc}")
+        for leaf, kind, _, _ in restores:
+            try:
+                assert _read(raft_env, PREFIX + leaf, kind) == original[leaf]
+            except (Exception, pytest.skip.Exception, pytest.fail.Exception) as exc:
+                errors.append(f"{leaf}: restoration readback failed: {exc}")
+        assert not errors, "Link-state cleanup failed: " + "; ".join(errors)
+
+
+@pytest.mark.feature(name="capabilities")
+@pytest.mark.parametrize("case", tuple(_params("TelcoVoiceMgrHal_GetCapabilities")))
+def test_18_telcovoice_get_capabilities(raft_env, case):
+    """Require the version-specific capabilities output-structure adapter."""
+    expected = _expected(case)
+    result = run(
+        COMPONENT, raft_env, "TelcoVoiceMgrHal_GetCapabilities",
+        **_request_kwargs("TelcoVoiceMgrHal_GetCapabilities", case.parameters),
+    )
+    _check(result, expected)
+
+
+@pytest.mark.feature(name="voice_profile")
+@pytest.mark.parametrize("case", tuple(_params("TelcoVoiceMgrHal_GetVoiceProfile")))
+def test_19_telcovoice_get_voice_profile(raft_env, case):
+    """Require the version-specific voice-profile output-structure adapter."""
+    expected = _expected(case)
+    result = run(
+        COMPONENT, raft_env, "TelcoVoiceMgrHal_GetVoiceProfile",
+        **_request_kwargs("TelcoVoiceMgrHal_GetVoiceProfile", case.parameters),
+    )
+    _check(result, expected)
+
+
+@pytest.mark.feature(name="phy_interface")
+@pytest.mark.parametrize("case", tuple(_params("TelcoVoiceMgrHal_GetPhyInterface")))
+def test_20_telcovoice_get_phy_interface(raft_env, case):
+    """A valid vsIndex reads the line's POTS.FXS.1 parameters (status 0); the
+    NULL-output variant is not expressible on the json-hal VL and skips."""
+    expected = _expected(case)
+    result = run(
+        COMPONENT, raft_env, "TelcoVoiceMgrHal_GetPhyInterface",
+        **_request_kwargs("TelcoVoiceMgrHal_GetPhyInterface", case.parameters),
+    )
+    _check(result, expected)
+
+
+@pytest.mark.feature(name="events")
+@pytest.mark.parametrize("case", tuple(_params("TelcoVoiceMgrHal_EventSubscribe")))
+def test_21_telcovoice_event_subscribe(raft_env, case):
+    """Valid subscriptions are accepted (status 0); NULL callback/name and unknown
+    notification types are rejected by the VL (status -1)."""
+    expected = _expected(case)
+    result = run(
+        COMPONENT, raft_env, "TelcoVoiceMgrHal_EventSubscribe",
+        **_request_kwargs("TelcoVoiceMgrHal_EventSubscribe", case.parameters),
+    )
+    _check(result, expected)
+
+
+@pytest.mark.feature(name="firewall")
+@pytest.mark.parametrize("case", tuple(_params("eventcb_FirewallRuleData")))
+def test_22_telcovoice_firewall_rule_data(raft_env, case):
+    """Check VL recorder transport/bounds, not manager firewall processing."""
+    expected = _expected(case)
+    result = run(
+        COMPONENT, raft_env, "eventcb_FirewallRuleData",
+        **_request_kwargs("eventcb_FirewallRuleData", case.parameters),
+    )
+    _check(result, expected)
+    _check_firewall_recording(result, case.parameters)
+
+
+def _check_firewall_recording(result, parameters):
+    """Validate the recorder's snapshot without assuming a fresh event counter."""
+    count = field(result["output"], "events")
+    assert type(count) is int and count >= 1, result
+    message, length = parameters["msg"], parameters["len"]
+    expected = message[:length] if message is not None and length > 0 else ""
+    assert _text(result["output"], "last_msg") == expected, result
+
+
+@pytest.mark.feature(name="json_request")
+@pytest.mark.parametrize("case", tuple(_params("TelcoVoiceMgrHal_SendJsonRequest")))
+def test_23_telcovoice_send_json_request(raft_env, case):
+    """Check supported JSON actions; exact envelopes and mutations stay gated."""
+    expected = _expected(case)
+    result = run(
+        COMPONENT, raft_env, "TelcoVoiceMgrHal_SendJsonRequest",
+        **_request_kwargs("TelcoVoiceMgrHal_SendJsonRequest", case.parameters),
+    )
+    _check(result, expected)
+
+
+# --------------------------------------------------------------------------
+# DUT tooling CLI (formerly utils/*.py). Run from the repository root with the
+# same environment as the L1 run, e.g.
+#
+#   RAFT_CONFIG=configs/rack.yml TELCOVOICE_VL_DUT_CLI=... TELCOVOICE_VL_DUT_SERVER=... \
+#   TELCOVOICE_VL_SOCKET_PATH=... .venv/bin/python tests/L1/telcovoice/test_telcovoice_l1.py <command>
+#
+#   get <name>                       read one parameter (TelcoVoiceHal_GetSingleParameter)
+#   set <name> <bool|int|uint|string> <value>   write one parameter (TelcoVoiceMgrHal_SetParam<Type>)
+#   probe-getters [--batch N] [--names-file F] [--no-schema]
+#       ask the DUT which getter names it returns -> logs/dut_param_support/<ts>/report.{md,json}
+#   probe-setters [--api Bool|Int|ULong|String] [--names-file F] [--allow-dut-state-changes]
+#       same-value setParameters write-back per typed setter name
+#       -> logs/dut_setter_support/<ts>/report.{md,json}
+#   reclassify-getters --report R | --dut-output F [--dry-run]
+#   reclassify-setters --report R | --dut-output F [--dry-run]
+#       move profile cases between valid/invalid from the probe verdicts
+# --------------------------------------------------------------------------
+_JSON_SPAN = re.compile(r"\{.*\}", re.DOTALL)
+_SUCCESS_STATUS = {"success", "ok", "succeeded"}
+_VERDICT_LINE = re.compile(r"^\s*(SUPPORTED|NOT_SUPPORTED|HAL_ERROR|NOT_READABLE|READABLE)\s+(\S+)")
+_SETTER_NOTE = ("Setter inputs contain only the 205 names confirmed writable by supplied "
+                "metadata, not HAL write approval.")
+
+
+def _cli_log(message):
+    from datetime import datetime
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] {message}", flush=True)
+
+
+def _cli_envelope(output):
+    """Decode the json-hal JSON object embedded in the CLI text, else None."""
+    match = _JSON_SPAN.search(output or "")
+    if not match:
+        return None
+    try:
+        document = json.loads(match.group(0))
+    except ValueError:
+        return None
+    return document if isinstance(document, dict) else None
+
+
+def _cli_context(config):
+    from framework.raft.execution import RaftEnvironment
+    config = config or "configs/rack.yml"
+    return RaftEnvironment(config, COMPONENT)
+
+
+def _cli_exchange(env, operation, payload, timeout):
+    from framework.raft.execution import build_command
+    command = build_command(REGISTRATION, operation, payload, timeout_seconds=timeout - 5)
+    result = env.run_command_result(command, timeout=timeout)
+    output, rc = result.get("output", ""), result.get("returncode")
+    return output, rc, _cli_envelope(output)
+
+
+def _cli_get_parameters(env, names, timeout):
+    """getParameters for names -> (output, rc, {returned name: entry} or None)."""
+    payload = json.dumps({"params": [{"name": n} for n in names]}, separators=(",", ":"))
+    output, rc, doc = _cli_exchange(env, "getParameters", payload, timeout)
+    if doc is None or not isinstance(doc.get("params"), list):
+        return output, rc, None
+    returned = {e["name"]: e for e in doc["params"]
+                if isinstance(e, dict) and isinstance(e.get("name"), str)}
+    return output, rc, returned
+
+
+def _cli_set_parameter(env, name, label, value, timeout):
+    payload = json.dumps({"params": [{"name": name, "value": value, "type": label}]},
+                         separators=(",", ":"))
+    return _cli_exchange(env, "setParameters", payload, timeout)
+
+
+def _cli_json_value(kind, label, value):
+    """Coerce the DUT-reported value to the JSON type the dispatcher validates."""
+    if label == "boolean" or kind == "bool":
+        return value if isinstance(value, bool) else str(value).strip().lower() in ("true", "1")
+    if label in ("int", "unsignedInt", "unsignedLong") or kind in ("int", "uint"):
+        return int(value) if isinstance(value, (bool, int)) else int(str(value).strip())
+    return value if isinstance(value, str) else json.dumps(value)
+
+
+def _cli_classify_write(output, rc, doc):
+    """Return (support, detail) for one setParameters exchange."""
+    text = (output or "").strip()
+    if doc is not None:
+        result = doc.get("Result", doc.get("result"))
+        status = result.get("Status", result.get("status")) if isinstance(result, dict) else None
+        if isinstance(status, str):
+            if status.lower() in _SUCCESS_STATUS:
+                return "supported", f"Result.Status={status}"
+            return "not_supported", f"VL reported result status {status!r}"
+        for key in ("error", "Error", "fault", "Fault"):
+            if key in doc:
+                return "not_supported", f"VL reply carries {key}: {doc[key]!r}"[:300]
+        action = doc.get("action", doc.get("Action"))
+        if isinstance(action, str) and action.lower().endswith("response") and rc == 0:
+            return "supported", f"action={action}"
+    if re.search(r"^status: 0\s*$", text, re.MULTILINE) and rc == 0:
+        return "supported", "status: 0"
+    if re.search(r"^status: -1\s*$", text, re.MULTILINE) or re.search(r"^error:", text, re.MULTILINE):
+        error = re.search(r"^error: ?(.*)$", text, re.MULTILINE)
+        return "not_supported", (error.group(1) if error else text)[:300]
+    return "hal_error", f"no decodable setParameters reply (rc={rc}): {text[:200]}"
+
+
+def _cli_prepare(args, subdir):
+    from datetime import datetime, timezone
+    from framework.dut.dut_control import ensure_backend
+    env = _cli_context(args.config)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    out_dir = ROOT / "logs" / subdir / stamp
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _cli_log(f"DUT config: {env.config}")
+    _cli_log("Preparing DUT voice backend (telcovoice_vl) ...")
+    _cli_log("  " + ensure_backend(env).strip().replace("\n", "\n  "))
+    return env, stamp, out_dir
+
+
+def _cli_names_file(path):
+    for line in open(path):
+        line = line.strip()
+        if line and not line.startswith("#"):
+            yield line.split()
+
+
+def cli_param(args):
+    """get/set one parameter through the legacy API (TelcoVoiceHal_GetSingleParameter /
+    TelcoVoiceMgrHal_SetParam<Type>); exit status is the HAL status."""
+    env = _cli_context(args.config)
+    timeout = OPTIONS.get("request_timeout_seconds", 150)
+    if args.command == "get":
+        result = run(COMPONENT, env, GET, parameters={"name": args.name},
+                     timeout_seconds=timeout, infra_recovery=False)
+    else:
+        if not OPTIONS.get("writes_approved", False):
+            raise SystemExit("telcovoice writes_approved is false in the DUT profile")
+        api, key, _ = TYPED[args.type]
+        value = args.value
+        if args.type == "bool":
+            if value.strip().lower() not in ("true", "false", "0", "1"):
+                raise SystemExit(f"bool value must be true/false/1/0, got {value!r}")
+            value = 1 if value.strip().lower() in ("true", "1") else 0
+        elif args.type in ("int", "uint"):
+            value = int(value)
+            if args.type == "uint" and value < 0:
+                raise SystemExit("uint value must not be negative")
+        result = run(COMPONENT, env, api, parameters={"HalName": args.name, key: value},
+                     timeout_seconds=timeout, infra_recovery=False)
+    sys.stdout.write(result["output"])
+    if result.get("raw_output"):
+        sys.stdout.write("--- raw VL reply ---\n" + result["raw_output"].rstrip() + "\n")
+    return int(result["returncode"])
+
+
+def cli_probe_getters(args):
+    """Live probe: which getter names does the DUT return?  A name present in the
+    getParametersResponse is SUPPORTED, a dropped name NOT_SUPPORTED; a batch
+    answered with an error is re-asked one name at a time (HAL_ERROR)."""
+    import shlex
+    import time
+    env, stamp, out_dir = _cli_prepare(args, "dut_param_support")
+    schema_names = None
+    if not args.no_schema:
+        _cli_log("Asking DUT: getSchema")
+        output, rc, doc = _cli_exchange(env, "getSchema", None, args.timeout)
+        schema_text = f"=== getSchema (rc={rc}) ===\n{output}\n"
+        info = (doc or {}).get("SchemaInfo") or (doc or {}).get("schemaInfo") or {}
+        path = info.get("FilePath") or info.get("filePath") or info.get("path") if isinstance(info, dict) else None
+        if path:
+            _cli_log(f"Reading schema file on DUT: {path}")
+            result = env.run_command_result(f"cat {shlex.quote(str(path))}", timeout=args.timeout)
+            content, rc2 = result.get("output", ""), result.get("returncode")
+            schema_text += f"\n=== {path} (rc={rc2}) ===\n{content}\n"
+            if rc2 == 0:
+                found = set(re.findall(r"Device\.Services\.VoiceService\.[A-Za-z0-9_.{}\-$]+", content))
+                schema_names = sorted(found) or None
+        (out_dir / "schema.txt").write_text(schema_text)
+
+    names = [PREFIX + row["name"] for row in INVENTORY]
+    if args.names_file:
+        for parts in _cli_names_file(args.names_file):
+            if parts[0] not in names:
+                names.append(parts[0])
+    _cli_log(f"Probing {len(names)} parameter names on the DUT in batches of {args.batch}")
+
+    def classify(chunk, returned):
+        return {name: ({"support": "supported", "type": returned[name].get("type"),
+                        "value": returned[name].get("value")} if name in returned else
+                       {"support": "not_supported",
+                        "detail": "name absent from DUT getParametersResponse"})
+                for name in chunk}
+
+    verdicts, raw, started = {}, [], time.time()
+    for i in range(0, len(names), args.batch):
+        chunk = names[i:i + args.batch]
+        output, rc, returned = _cli_get_parameters(env, chunk, args.timeout)
+        raw.append({"names": chunk, "rc": rc, "output": output})
+        if returned is not None:
+            verdicts.update(classify(chunk, returned))
+            _cli_log(f"  [{i + len(chunk)}/{len(names)}] ok")
+            continue
+        _cli_log(f"  [{i + len(chunk)}/{len(names)}] batch error (rc={rc}) -> re-asking each name")
+        for name in chunk:
+            output, rc, returned = _cli_get_parameters(env, [name], args.timeout)
+            raw.append({"names": [name], "rc": rc, "output": output})
+            if returned is not None:
+                verdicts.update(classify([name], returned))
+            else:
+                verdicts[name] = {"support": "hal_error",
+                                  "detail": f"no decodable getParametersResponse (rc={rc}): "
+                                            f"{output.strip()[:200]}"}
+    _cli_log(f"Probe finished in {time.time() - started:.0f}s")
+
+    groups = {"supported": [], "not_supported": [], "hal_error": []}
+    for name in names:
+        groups[verdicts[name]["support"]].append(name)
+    md = [f"# TelcoVoice DUT parameter support (live probe {stamp} UTC)", "",
+          f"DUT config: `{env.config}`  ", f"Voice service index: {VS}  ",
+          f"Names probed: {len(names)}", "", "| Verdict | Count |", "|---|---|",
+          f"| Supported (DUT returned a value) | {len(groups['supported'])} |",
+          f"| Not supported (DUT dropped the name from its reply) | {len(groups['not_supported'])} |",
+          f"| HAL error (DUT knows the name but the vendor getter failed) | {len(groups['hal_error'])} |", ""]
+    if schema_names is not None:
+        md += [f"DUT schema file declares {len(schema_names)} VoiceService paths (see schema.txt).", ""]
+    for key, title in (("not_supported", "Not supported by DUT"), ("hal_error", "HAL/vendor error"),
+                       ("supported", "Supported by DUT")):
+        md += [f"## {title} ({len(groups[key])})", ""]
+        by_obj = {}
+        for n in groups[key]:
+            by_obj.setdefault(n[len(PREFIX):].split(".")[0], []).append(n)
+        for obj, items in sorted(by_obj.items(), key=lambda kv: -len(kv[1])):
+            md.append(f"### {obj} ({len(items)})")
+            for n in items:
+                v = verdicts[n]
+                extra = (f"  = `{v.get('value')}` ({v.get('type')})" if key == "supported"
+                         else f"  - {v.get('detail')}" if key == "hal_error" else "")
+                md.append(f"- {n}{extra}")
+            md.append("")
+    (out_dir / "report.md").write_text("\n".join(md))
+    json.dump({"timestamp": stamp, "config": str(env.config), "voice_service_index": VS,
+               "verdicts": verdicts, "raw_exchanges": raw, "schema_names": schema_names},
+              open(out_dir / "report.json", "w"), indent=1)
+    print("\n" + "\n".join(md[:12]) + f"\n\nFull report: {out_dir / 'report.md'}")
+    print(f"Apply to the profile: {sys.argv[0]} reclassify-getters --report {out_dir / 'report.json'}")
+    return 0
+
+
+def cli_probe_setters(args):
+    """Live probe: which typed setter names does the DUT accept?  Per name: read
+    (absent -> NOT_READABLE, never written), write the SAME value back with the
+    DUT-reported type (Result.Status Success -> SUPPORTED, rejection ->
+    NOT_SUPPORTED, undecodable -> HAL_ERROR), read back (original rewritten if
+    the DUT normalised it).  Writes need --allow-dut-state-changes."""
+    import time
+    env, stamp, out_dir = _cli_prepare(args, "dut_setter_support")
+    names = {}
+    for group in ("valid", "invalid"):
+        for row in _inventory(setters=True, category=group):
+            api = TYPED[row["type"]][0]
+            if args.api and api != SET + args.api:
+                continue
+            names.setdefault("Device.Services.VoiceService.1." + row["name"],
+                             {"kind": row["type"], "api": api, "profile_group": group})
+    if args.names_file:
+        for parts in _cli_names_file(args.names_file):
+            name = parts[0] if parts[0].startswith("Device.") else PREFIX + parts[0]
+            kind = parts[1] if len(parts) > 1 and parts[1] in TYPED else "string"
+            names.setdefault(name, {"kind": kind, "api": TYPED[kind][0], "profile_group": "extra"})
+    mode = "write-back" if args.allow_dut_state_changes else "read-only"
+    _cli_log(f"Probing {len(names)} setter names on the DUT ({mode})")
+    if not args.allow_dut_state_changes:
+        _cli_log("  --allow-dut-state-changes not given: no setParameters will be sent")
+
+    verdicts, raw, started = {}, [], time.time()
+    for index, (name, info) in enumerate(names.items(), 1):
+        kind = info["kind"]
+        verdict = dict(support=None, **info)
+        output, rc, returned = _cli_get_parameters(env, [name], args.timeout)
+        raw.append({"step": "read", "name": name, "rc": rc, "output": output})
+        entry = (returned or {}).get(name)
+        if entry is None:
+            verdict.update(support="not_readable",
+                           detail=f"name absent from DUT getParametersResponse (rc={rc}); "
+                                  "cannot be snapshotted, write not attempted")
+            verdicts[name] = verdict
+            _cli_log(f"  [{index}/{len(names)}] {name}: NOT_READABLE")
+            continue
+        label = entry.get("type") or compat.TYPE_LABELS[TYPED[kind][2]]
+        current = entry.get("value")
+        verdict.update(type=label, value=current)
+        if not args.allow_dut_state_changes:
+            verdict.update(support="readable", detail="read-only run; write not attempted")
+            verdicts[name] = verdict
+            _cli_log(f"  [{index}/{len(names)}] {name}: readable = {current!r} ({label})")
+            continue
+        try:
+            value = _cli_json_value(kind, label, current)
+        except (TypeError, ValueError) as exc:
+            verdict.update(support="hal_error",
+                           detail=f"DUT value {current!r} cannot be re-encoded as {label}: {exc}")
+            verdicts[name] = verdict
+            _cli_log(f"  [{index}/{len(names)}] {name}: HAL_ERROR (value encoding)")
+            continue
+        output, rc, doc = _cli_set_parameter(env, name, label, value, args.timeout)
+        raw.append({"step": "write", "name": name, "value": value, "type": label, "rc": rc, "output": output})
+        support, detail = _cli_classify_write(output, rc, doc)
+        verdict.update(support=support, detail=detail)
+        output, rc, returned = _cli_get_parameters(env, [name], args.timeout)
+        raw.append({"step": "readback", "name": name, "rc": rc, "output": output})
+        after = (returned or {}).get(name)
+        if after is None:
+            verdict["readback"] = "name missing after the write"
+        elif str(after.get("value")) != str(current):
+            verdict["readback"] = f"value changed {current!r} -> {after.get('value')!r}; original rewritten"
+            output, rc, doc = _cli_set_parameter(env, name, label, value, args.timeout)
+            raw.append({"step": "restore", "name": name, "rc": rc, "output": output})
+        else:
+            verdict["readback"] = "unchanged"
+        verdicts[name] = verdict
+        _cli_log(f"  [{index}/{len(names)}] {name}: {support.upper()} ({detail[:60]})")
+    _cli_log(f"Probe finished in {time.time() - started:.0f}s")
+
+    groups = {"supported": [], "not_supported": [], "hal_error": [], "not_readable": [], "readable": []}
+    for name, verdict in verdicts.items():
+        groups[verdict["support"]].append(name)
+    md = [f"# TelcoVoice DUT setter support (live probe {stamp} UTC, {mode})", "",
+          f"DUT config: `{env.config}`  ", f"Names probed: {len(names)}", "",
+          "| Verdict | Count |", "|---|---|",
+          f"| Supported (same-value setParameters accepted) | {len(groups['supported'])} |",
+          f"| Not supported (DUT rejected the write) | {len(groups['not_supported'])} |",
+          f"| HAL error (undecodable reply / value not re-encodable) | {len(groups['hal_error'])} |",
+          f"| Not readable (getter dropped the name; write not attempted) | {len(groups['not_readable'])} |",
+          f"| Readable only (read-only run) | {len(groups['readable'])} |", ""]
+    for key, title in (("not_supported", "Not supported by DUT (write rejected)"),
+                       ("hal_error", "HAL/vendor error"),
+                       ("not_readable", "Not readable (no snapshot possible)"),
+                       ("readable", "Readable (write not attempted)"),
+                       ("supported", "Supported by DUT (write accepted)")):
+        if not groups[key]:
+            continue
+        md += [f"## {title} ({len(groups[key])})", ""]
+        by_api = {}
+        for n in groups[key]:
+            by_api.setdefault(verdicts[n]["api"], []).append(n)
+        for api, items in sorted(by_api.items()):
+            md.append(f"### {api} ({len(items)})")
+            for n in items:
+                v = verdicts[n]
+                extra = f"  = `{v.get('value')}` ({v.get('type')})" if "value" in v else ""
+                if key in ("not_supported", "hal_error", "not_readable"):
+                    extra += f"  - {v.get('detail')}"
+                if v.get("readback") and v["readback"] != "unchanged":
+                    extra += f"  [readback: {v['readback']}]"
+                md.append(f"- {n}{extra}")
+            md.append("")
+    (out_dir / "report.md").write_text("\n".join(md))
+    json.dump({"timestamp": stamp, "config": str(env.config), "mode": mode,
+               "verdicts": verdicts, "raw_exchanges": raw},
+              open(out_dir / "report.json", "w"), indent=1)
+    print("\n" + "\n".join(md[:13]) + f"\n\nFull report: {out_dir / 'report.md'}")
+    if args.allow_dut_state_changes:
+        print(f"Apply to the profile: {sys.argv[0]} reclassify-setters --report {out_dir / 'report.json'}")
+    return 0
+
+
+def _cli_short(name):
+    return name[len("Device.Services.VoiceService.1."):] if name.startswith("Device.") else name
+
+
+def _cli_load_verdicts(args):
+    """{short name: supported?} from a probe report.json and/or 'VERDICT name' lines."""
+    support, stamp = {}, ""
+    if args.report:
+        data = json.loads(Path(args.report).read_text())
+        stamp = data.get("timestamp", "")
+        for name, verdict in data["verdicts"].items():
+            if verdict.get("support") in ("supported", "not_supported"):
+                support[_cli_short(name)] = verdict["support"] == "supported"
+    if args.dut_output:
+        for line in Path(args.dut_output).read_text(errors="replace").splitlines():
+            m = _VERDICT_LINE.match(line)
+            if m and m.group(1) in ("SUPPORTED", "NOT_SUPPORTED"):
+                support[_cli_short(m.group(2))] = m.group(1) == "SUPPORTED"
+    print(f"verdicts loaded : {len(support)} (supported={sum(support.values())}, "
+          f"not_supported={len(support) - sum(support.values())})")
+    return support, stamp
+
+
+def _cli_dump_case(case):
+    return "      " + json.dumps(case, separators=(",", ":"))
+
+
+def _cli_renumber(cases):
+    return [{"Case_ID": i, "parameters": dict(c["parameters"])} for i, c in enumerate(cases, 1)]
+
+
+def _cli_write_profile(args, new_text):
+    json.loads(new_text)  # must still be valid JSON
+    if args.dry_run:
+        print("dry run: profile not written")
+        return 0
+    Path(args.json).write_text(new_text)
+    print(f"wrote {args.json}")
+    return 0
+
+
+def cli_reclassify_getters(args):
+    """Move TelcoVoiceHal_GetSingleParameter cases: SUPPORTED -> valid,
+    NOT_SUPPORTED -> invalid (after the hand-written invalid cases); Case_IDs are
+    renumbered from 1 per group.  Only the GET section text is rewritten."""
+    support, _ = _cli_load_verdicts(args)
+    text = Path(args.json).read_text()
+    section = json.loads(text)[GET]
+    invalid_cases = section["invalid"]["cases"]
+    static_invalid = [c for c in invalid_cases if c["parameters"].get("type") is None]
+    moved_back = [c for c in invalid_cases if c["parameters"].get("type") is not None]
+    new_valid, new_invalid, unknown = [], [], []
+    for case in section["valid"]["cases"] + moved_back:
+        name = _cli_short(case["parameters"]["name"])
+        if name not in support:
+            unknown.append(name)
+            new_valid.append(case)
+        elif support[name]:
+            new_valid.append(case)
+        else:
+            new_invalid.append(case)
+    new_valid = _cli_renumber(new_valid)
+    new_invalid = _cli_renumber(static_invalid + new_invalid)
+    print(f"valid (supported): {len(new_valid)}")
+    print(f"invalid          : {len(new_invalid)} ({len(static_invalid)} static + "
+          f"{len(new_invalid) - len(static_invalid)} unsupported)")
+    if unknown:
+        print(f"no verdict (kept valid): {len(unknown)}", file=sys.stderr)
+    rendered = "\n".join([
+        '  "%s": {' % GET, '    "columns":["name","type","value"],', '    "valid":{"cases":[',
+        ",\n".join(_cli_dump_case(c) for c in new_valid), '    ]},', '    "invalid":{"cases":[',
+        ",\n".join(_cli_dump_case(c) for c in new_invalid), '    ]}', '  },'])
+    start = text.index('  "%s": {' % GET)
+    end = text.index('  "TelcoVoiceMgrHal_InitData"', start)
+    return _cli_write_profile(args, text[:start] + rendered + "\n" + text[end:])
+
+
+def cli_reclassify_setters(args):
+    """Move typed setter cases (SetParamBool/Int/ULong/String): SUPPORTED ->
+    valid, NOT_SUPPORTED -> invalid; other verdicts keep their group.  Case_IDs
+    are renumbered from 1 per group; the generic SetParam section is untouched."""
+    support, stamp = _cli_load_verdicts(args)
+    text = Path(args.json).read_text()
+    profile = json.loads(text)
+    new_text, totals = text, {"valid": 0, "invalid": 0}
+    for kind, (api, key, _) in TYPED.items():
+        section = profile[api]
+        new_valid, new_invalid, unknown = [], [], []
+        for case in section["valid"]["cases"] + section["invalid"]["cases"]:
+            name = _cli_short(case["parameters"]["HalName"])
+            if name not in support:
+                unknown.append(name)
+                (new_valid if case in section["valid"]["cases"] else new_invalid).append(case)
+            elif support[name]:
+                new_valid.append(case)
+            else:
+                new_invalid.append(case)
+        new_valid, new_invalid = _cli_renumber(new_valid), _cli_renumber(new_invalid)
+        totals["valid"] += len(new_valid)
+        totals["invalid"] += len(new_invalid)
+        print(f"{api}: valid {len(section['valid']['cases'])} -> {len(new_valid)}, "
+              f"invalid {len(section['invalid']['cases'])} -> {len(new_invalid)}"
+              + (f", no verdict {len(unknown)}" if unknown else ""))
+        lines = ['  "%s": {' % api, '    "columns":["HalName","%s"],' % key, '    "valid":{"cases":[',
+                 ",\n".join(_cli_dump_case(c) for c in new_valid)]
+        if new_invalid:
+            lines += ['    ]},"invalid":{"cases":[', ",\n".join(_cli_dump_case(c) for c in new_invalid), '    ]}']
+        else:
+            lines.append('    ]},"invalid":{"cases":[]}')
+        lines.append('  },')
+        start = new_text.index('  "%s": {' % api)
+        end = new_text.index('\n  "', start + 1) + 1
+        new_text = new_text[:start] + "\n".join(lines) + "\n" + new_text[end:]
+    if _SETTER_NOTE in new_text:
+        when = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}" if len(stamp) >= 8 else "live probe"
+        new_text = new_text.replace(_SETTER_NOTE, _SETTER_NOTE + (
+            " Typed setter valid cases are the names the DUT accepted on a same-value "
+            f"setParameters write (live probe, {when}); typed setter invalid cases are the "
+            "names the DUT rejected (expected -1, no state change)."))
+    print(f"typed setters: {totals['valid']} valid, {totals['invalid']} invalid")
+    return _cli_write_profile(args, new_text)
+
+
+# =============================================================================
+# Offline tests (no DUT needed) for configs/telcovoice_settings.py.
+# These never request raft_env, so they skip DUT preparation and are
+# deselected by --api/--case-id filters (no hal_case marker).
+# =============================================================================
+
+
+@pytest.fixture(scope="module")
+def component():
+    try:
+        get_settings()
+    except RuntimeError:
+        configure(create_settings())
+    return get_settings().components["telcovoice"]
+
+
+def _args(command):
+    return shlex.split(command)
+
+
+@pytest.mark.parametrize("null_key", [None, "dns_server_address", "ipAddrFamily", "wanIpAddress"])
+def test_link_up_native_transport_preserves_null(component, monkeypatch, null_key):
+    monkeypatch.setitem(component.options, "deployed_apis", {"setLinkUp"})
+    payload = {"uVsIndex": 1, "dns_server_address": "2001:db8::53",
+               "ipAddrFamily": "IPv6", "wanIpAddress": "2001:db8::1"}
+    if null_key:
+        payload[null_key] = None
+    command = compat.build_command(component, "TelcoVoiceMgrHal_SetLinkUp",
+                                   parameters_json=json.dumps(payload))
+    args = _args(command)
+    assert "--api=setLinkUp" in args
+    assert json.loads(next(a[7:] for a in args if a.startswith("--json="))) == payload
+
+
+def test_link_up_requires_deployed_capability(component, monkeypatch):
+    monkeypatch.setitem(component.options, "deployed_apis", {"setParameters"})
+    with pytest.raises(compat.UnsupportedByDeployedVL, match="does not list setLinkUp"):
+        compat.build_command(component, "TelcoVoiceMgrHal_SetLinkUp", parameters={
+            "uVsIndex": 1, "dns_server_address": None,
+            "ipAddrFamily": "IPv6", "wanIpAddress": "2001:db8::1"})
+
+
+@pytest.mark.parametrize("cleanup_failure", [False, True, "skip"])
+def test_link_up_restores_every_parameter_after_failure(monkeypatch, cleanup_failure):
+    module = sys.modules[__name__]
+    values = {"X_RDK_DnsServers": "2001:db8::53", "X_RDK_BoundIpAddr": "2001:db8::1",
+              "X_RDK_IpAddressFamily": "IPv6", "X_RDK_Enable": "1"}
+    writes, reads = [], []
+
+    def read(env, name, kind):
+        reads.append(name)
+        return values[name.removeprefix(PREFIX)]
+
+    def invoke(env, api, payload):
+        writes.append((api, payload))
+        if cleanup_failure and len(writes) == 1:
+            if cleanup_failure == "skip":
+                pytest.skip("injected cleanup skip")
+            raise RuntimeError("injected cleanup failure")
+        return {"returncode": 0, "output": "status: 0\n"}
+
+    monkeypatch.setattr(module, "_read", read)
+    monkeypatch.setattr(module, "_invoke", invoke)
+    error = AssertionError if cleanup_failure else RuntimeError
+    match = "Link-state cleanup failed" if cleanup_failure else "body failure"
+    with pytest.raises(error, match=match):
+        with _restore_link_state(None) as original:
+            assert original == values
+            raise RuntimeError("body failure")
+    assert [p["HalName"] for _, p in writes] == [PREFIX + leaf for leaf in values]
+    assert writes[-1] == (SET + "ULong", {"HalName": PREFIX + "X_RDK_Enable", "uValue": 1})
+    assert len(reads) == 8
+
+
+def test_link_up_snapshot_failure_never_writes(monkeypatch):
+    module = sys.modules[__name__]
+    def unreadable(*args):
+        raise RuntimeError("snapshot unavailable")
+    def unexpected_write(*args):
+        pytest.fail("Write attempted without complete snapshot")
+    monkeypatch.setattr(module, "_read", unreadable)
+    monkeypatch.setattr(module, "_invoke", unexpected_write)
+    with pytest.raises(RuntimeError, match="snapshot unavailable"):
+        with _restore_link_state(None):
+            pytest.fail("Entered mutation scope without snapshot")
+
+
+def test_component_registers_compat_hooks(component):
+    assert component.command_builder is compat.build_command
+    assert component.response_adapter is compat.adapt_response
+    assert component.options["api_aliases"][compat.LEGACY_GET] == "getParameters"
+
+
+def test_single_read_is_translated_to_getparameters(component):
+    name = "Device.Services.VoiceService.1.X_RDK_Enable"
+    cmd = compat.build_command(component, compat.LEGACY_GET, json.dumps({"name": name}),
+                               timeout_seconds=20)
+    args = _args(cmd)
+    assert "--api=getParameters" in args
+    payload = json.loads(next(a for a in args if a.startswith("--json="))[len("--json="):])
+    assert payload == {"params": [{"name": name}]}
+    assert "--timeout=20" in args
+
+
+def test_flat_parameters_read_is_translated(component):
+    cmd = compat.build_command(component, compat.LEGACY_GET, parameters={"name": "A.B"})
+    assert "--api=getParameters" in _args(cmd)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"parameters_json": json.dumps({"name": "A", "extra": 1})},
+    {"parameters_json": json.dumps({"name": 5})},
+    {"parameters_json": "not json"},
+])
+def test_untranslatable_reads_raise(component, kwargs):
+    with pytest.raises(compat.UnsupportedByDeployedVL):
+        compat.build_command(component, compat.LEGACY_GET, **kwargs)
+
+
+WITHOUT_NULL_OUTPUT = frozenset({"init", "terminate", "getParameters", "setParameters"})
+WITH_NULL_OUTPUT = WITHOUT_NULL_OUTPUT | {compat.GENERIC_NULL_OUTPUT}
+
+
+@pytest.mark.parametrize("api, kwargs, names", [
+    (compat.LEGACY_GET, {"parameters": {"name": "Device.Services.VoiceService.1.Enable"}},
+     ["Device.Services.VoiceService.1.Enable"]),
+    (compat.LEGACY_GET, {"parameters_json": json.dumps({"name": "A.B"})}, ["A.B"]),
+    ("TelcoVoiceHal_GetLineStats", {"parameters": {"param_name": "A.Stats"}}, ["A.Stats"]),
+    ("TelcoVoiceHal_GetCallLogStats", {"parameters": {"param_name": "A.Stats"}}, ["A.Stats"]),
+    (compat.LEGACY_GET_VOICE_SERVICES, {}, ["Device.Services.VoiceService."]),
+    (compat.LEGACY_GET_INIT_DATA, {"parameters": {}}, ["Device.Services.VoiceService."]),
+    (compat.LEGACY_GET_PHY_INTERFACE, {"parameters": {"vsIndex": "3"}},
+     ["Device.Services.VoiceService.3.POTS.FXS.1." + leaf
+      for leaf in compat.PHY_INTERFACE_LEAVES]),
+])
+def test_null_output_reads_forward_to_null_output_operation(component, monkeypatch,
+                                                            api, kwargs, names):
+    monkeypatch.setitem(component.options, "deployed_apis", WITH_NULL_OUTPUT)
+    cmd = compat.build_command(component, api, output_pointer="NULL_OUT", timeout_seconds=15,
+                               **kwargs)
+    args = _args(cmd)
+    assert "--api=nullOutput" in args
+    assert not any(a.startswith("--output-pointer") for a in args)
+    assert _json_arg(cmd) == {"api": "getParameters",
+                              "params": [{"name": name} for name in names]}
+    assert "--timeout=15" in args
+    # Discovery unavailable: the request is attempted and fails visibly on the DUT.
+    monkeypatch.delitem(component.options, "deployed_apis", raising=False)
+    assert "--api=nullOutput" in _args(
+        compat.build_command(component, api, output_pointer="NULL_OUT", **kwargs))
+    # Discovery proved the operation absent: honest skip.
+    monkeypatch.setitem(component.options, "deployed_apis", WITHOUT_NULL_OUTPUT)
+    with pytest.raises(compat.UnsupportedByDeployedVL, match="nullOutput"):
+        compat.build_command(component, api, output_pointer="NULL_OUT", **kwargs)
+
+
+def test_get_phy_interface_null_output_field_forwards(component, monkeypatch):
+    api = compat.LEGACY_GET_PHY_INTERFACE
+    monkeypatch.setitem(component.options, "deployed_apis", WITH_NULL_OUTPUT)
+    cmd = compat.build_command(component, api,
+                               json.dumps({"vsIndex": "1", "output": None}))
+    assert "--api=nullOutput" in _args(cmd)
+    assert _json_arg(cmd)["api"] == "getParameters"
+    assert _json_arg(cmd)["params"][0]["name"].startswith(
+        "Device.Services.VoiceService.1.POTS.FXS.1.")
+    monkeypatch.setitem(component.options, "deployed_apis", WITHOUT_NULL_OUTPUT)
+    with pytest.raises(compat.UnsupportedByDeployedVL, match="nullOutput"):
+        compat.build_command(component, api, parameters={"vsIndex": 1, "output": None})
+
+
+@pytest.mark.parametrize("api, request_", [
+    (compat.LEGACY_GET, {"name": "A.B"}),
+    ("TelcoVoiceHal_GetLineStats", {"param_name": "A.Stats"}),
+    (compat.LEGACY_GET_VOICE_SERVICES, {}),
+    (compat.LEGACY_GET_PHY_INTERFACE, {"vsIndex": "1", "output": None}),
+])
+def test_null_output_reply_is_the_dispatcher_failure_contract(api, request_):
+    result = {"output": "status: -1\nerror: HAL operation failed\n"
+                        "reason: NULL output pointer rejected before the json-hal exchange\n",
+              "returncode": 1}
+    assert compat.adapt_response(api, result, request=request_) is result
+
+
+def test_null_output_with_invalid_input_keeps_shape_rejection(component, monkeypatch):
+    # A NULL name under a NULL output is forwarded; the dispatcher's shape
+    # rejection is normalised like any other deliberate NULL-name read.
+    monkeypatch.setitem(component.options, "deployed_apis", WITH_NULL_OUTPUT)
+    cmd = compat.build_command(component, compat.LEGACY_GET, parameters={"name": None},
+                               output_pointer="NULL_PARAM")
+    assert _json_arg(cmd) == {"api": "getParameters", "params": [{"name": None}]}
+    out = compat.adapt_response(compat.LEGACY_GET, dict(REJECTION), request={"name": None})
+    assert out["output"] == "status: -1\nerror: HAL operation failed\n"
+    assert out["returncode"] == 1
+
+
+def test_other_apis_pass_through_unchanged(component):
+    cmd = compat.build_command(component, "init")
+    assert _args(cmd)[1:] == ["--component=telcovoice",
+                              f"--socket={component.socket_path}", "--api=init"]
+
+
+def test_get_voice_services_is_translated_to_subtree_read(component):
+    for kwargs in ({}, {"parameters_json": "{}"}, {"parameters": {}}):
+        cmd = compat.build_command(component, compat.LEGACY_GET_VOICE_SERVICES, **kwargs)
+        args = _args(cmd)
+        assert "--api=getParameters" in args
+        payload = json.loads(next(a for a in args if a.startswith("--json="))[len("--json="):])
+        assert payload == {"params": [{"name": "Device.Services.VoiceService."}]}
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"parameters_json": json.dumps({"extra": 1})},
+    {"parameters_json": "not json"},
+])
+def test_untranslatable_get_voice_services_raise(component, kwargs):
+    with pytest.raises(compat.UnsupportedByDeployedVL):
+        compat.build_command(component, compat.LEGACY_GET_VOICE_SERVICES, **kwargs)
+
+
+def test_get_phy_interface_is_translated_to_fxs_read(component):
+    api = compat.LEGACY_GET_PHY_INTERFACE
+    prefix = "Device.Services.VoiceService.2.POTS.FXS.1."
+    for kwargs in ({"parameters_json": json.dumps({"vsIndex": 2, "output": "VALID"})},
+                   {"parameters": {"vsIndex": "2"}}):
+        cmd = compat.build_command(component, api, **kwargs)
+        assert "--api=getParameters" in _args(cmd)
+        assert _json_arg(cmd) == {"params": [
+            {"name": prefix + leaf} for leaf in compat.PHY_INTERFACE_LEAVES]}
+    for kwargs in ({"parameters": {"vsIndex": 0}},
+                   {"parameters": {"vsIndex": 1, "extra": 1}},
+                   {"parameters": {"vsIndex": 1, "output": "OTHER"}}):
+        with pytest.raises(compat.UnsupportedByDeployedVL):
+            compat.build_command(component, api, **kwargs)
+
+
+def test_get_phy_interface_reply_adapts_to_status():
+    api = compat.LEGACY_GET_PHY_INTERFACE
+    prefix = "Device.Services.VoiceService.1.POTS.FXS.1."
+    reply = {"action": "getParametersResponse",
+             "params": [{"name": prefix + "Enable", "type": "boolean", "value": False},
+                        {"name": prefix + "VoiceProcessing.TransmitGain", "type": "int",
+                         "value": 0}]}
+    out = compat.adapt_response(api, {"output": json.dumps(reply), "returncode": 0},
+                                request={"vsIndex": 1, "output": "VALID"})
+    assert out["returncode"] == 0
+    assert out["output"].startswith("status: 0\nparameters: 2\n")
+    empty = compat.adapt_response(api, {"output": json.dumps({**reply, "params": []}),
+                                        "returncode": 0}, request={"vsIndex": 1})
+    assert empty["output"] == "status: -1\nerror: HAL operation failed\n"
+    other = compat.adapt_response(api, {"output": json.dumps(reply), "returncode": 0},
+                                  request={"vsIndex": 2})
+    assert other["output"] == "status: -1\nerror: HAL operation failed\n"
+
+
+@pytest.mark.parametrize("api, obj", [
+    (compat.LEGACY_GET_CAPABILITIES, "Device.Services.VoiceService.{vs}.Capabilities."),
+    (compat.LEGACY_GET_VOICE_PROFILE, "Device.Services.VoiceService.{vs}.VoIPProfile."),
+])
+def test_capabilities_and_voice_profile_are_subtree_reads(component, monkeypatch, api, obj):
+    cmd = compat.build_command(component, api,
+                               json.dumps({"vsIndex": "2", "output": "VALID"}))
+    assert "--api=getParameters" in _args(cmd)
+    assert _json_arg(cmd) == {"params": [{"name": obj.format(vs=2)}]}
+    monkeypatch.setitem(component.options, "deployed_apis", WITH_NULL_OUTPUT)
+    null = compat.build_command(component, api, parameters={"vsIndex": 2, "output": None})
+    assert "--api=nullOutput" in _args(null)
+    assert _json_arg(null) == {"api": "getParameters",
+                               "params": [{"name": obj.format(vs=2)}]}
+    with pytest.raises(compat.UnsupportedByDeployedVL):
+        compat.build_command(component, api, parameters={"vsIndex": 0})
+    reply = {"action": "getParametersResponse",
+             "params": [{"name": obj.format(vs=2) + "Leaf", "type": "string", "value": "x"}]}
+    out = compat.adapt_response(api, {"output": json.dumps(reply), "returncode": 0},
+                                request={"vsIndex": "2", "output": "VALID"})
+    assert out["output"].startswith("status: 0\nparameters: 1\n")
+    wrong = compat.adapt_response(api, {"output": json.dumps(reply), "returncode": 0},
+                                  request={"vsIndex": 3})
+    assert wrong["output"] == "status: -1\nerror: HAL operation failed\n"
+
+
+def test_get_call_log_data_reads_param_name(component, monkeypatch):
+    api = compat.LEGACY_GET_CALL_LOG_DATA
+    name = "Device.Services.VoiceService.1.CallLog.1.Session.1.Source.RTP.PacketsReceived"
+    cmd = compat.build_command(component, api,
+                               json.dumps({"handle": "LIVE_HANDLE", "ParamName": name}))
+    assert "--api=getParameters" in _args(cmd)
+    assert _json_arg(cmd) == {"params": [{"name": name}]}
+    # NULL ParamName is forwarded for the VL to reject, and the rejection is normalised.
+    null_name = compat.build_command(component, api,
+                                     parameters={"handle": "LIVE_HANDLE", "ParamName": None})
+    assert _json_arg(null_name) == {"params": [{"name": None}]}
+    rejected = compat.adapt_response(
+        api, {"output": "status: -1\nerror: invalid params array\n", "returncode": 2},
+        request={"handle": "LIVE_HANDLE", "ParamName": None})
+    assert rejected["output"] == "status: -1\nerror: HAL operation failed\n"
+    assert rejected["returncode"] == 1
+    # NULL handle is the NULL-output contract.
+    monkeypatch.setitem(component.options, "deployed_apis", WITH_NULL_OUTPUT)
+    null = compat.build_command(component, api, parameters={"handle": "NULL", "ParamName": name})
+    assert "--api=nullOutput" in _args(null)
+    assert _json_arg(null) == {"api": "getParameters", "params": [{"name": name}]}
+    with pytest.raises(compat.UnsupportedByDeployedVL):
+        compat.build_command(component, api, parameters={"ParamName": name})
+    reply = {"action": "getParametersResponse",
+             "params": [{"name": name, "type": "unsignedInt", "value": 7}]}
+    out = compat.adapt_response(api, {"output": json.dumps(reply), "returncode": 0},
+                                request={"handle": "LIVE_HANDLE", "ParamName": name})
+    assert out["output"] == f"status: 0\nname: {name}\ntype: 2\nvalue: 7\n" or \
+        out["output"].startswith(f"status: 0\nname: {name}\n")
+    other = compat.adapt_response(api, {"output": json.dumps(reply), "returncode": 0},
+                                  request={"handle": "LIVE_HANDLE", "ParamName": name + "X"})
+    assert other["output"] == "status: -1\nerror: HAL operation failed\n"
+
+
+def test_del_param_uses_dispatcher_operation(component, monkeypatch):
+    api = compat.LEGACY_DEL_PARAM
+    name = "Device.Services.VoiceService.1.Unknown.Parameter"
+    for param_name in (name, "", None):
+        cmd = compat.build_command(component, api, parameters={"param_name": param_name})
+        assert "--api=delParam" in _args(cmd)
+        assert _json_arg(cmd) == {"name": param_name}
+    for request_ in ({"param_name": None}, {"param_name": ""}):
+        rejected = compat.adapt_response(
+            api, {"output": "status: -1\nerror: invalid params array\n", "returncode": 2},
+            request=request_)
+        assert rejected["output"] == "status: -1\nerror: HAL operation failed\n"
+        assert rejected["returncode"] == 1
+    # A real name's rejection is never relabeled; the dispatcher reply is kept.
+    kept = {"output": "status: -1\nerror: HAL operation failed\nreason: object not found\n",
+            "returncode": 1}
+    assert compat.adapt_response(api, kept, request={"param_name": name}) is kept
+    with pytest.raises(compat.UnsupportedByDeployedVL):
+        compat.build_command(component, api, parameters={"param_name": name, "x": 1})
+    monkeypatch.setitem(component.options, "deployed_apis", WITHOUT_NULL_OUTPUT)
+    with pytest.raises(compat.UnsupportedByDeployedVL, match="delParam"):
+        compat.build_command(component, api, parameters={"param_name": name})
+
+
+@pytest.mark.parametrize("api, operation, list_key", [
+    (compat.LEGACY_ADD_CALL_CTRL_OUT_MAP, "addCallCtrlOutMap", "CallCtrlOutMapList"),
+    (compat.LEGACY_ADD_CALL_CTRL_NUMBERING_PLAN, "addCallCtrlNumberingPlan",
+     "CallCtrlNumPlanList"),
+])
+def test_add_call_ctrl_uses_dispatcher_operation(component, monkeypatch, api, operation,
+                                                 list_key):
+    live = {"pVoiceService": "LIVE_HANDLE", "pInsNumber": "INSTANCE_POINTER",
+            list_key: "LIVE_LIST"}
+    cmd = compat.build_command(component, api, parameters=live)
+    assert f"--api={operation}" in _args(cmd)
+    assert _json_arg(cmd) == {"service": True, "instance": True, "list": True}
+    for column, key in (("pVoiceService", "service"), ("pInsNumber", "instance"),
+                        (list_key, "list")):
+        cmd = compat.build_command(component, api, parameters={**live, column: None})
+        flags = _json_arg(cmd)
+        assert flags[key] is None and all(flags[k] for k in flags if k != key)
+    # Concrete values and output pointers cannot be marshalled to the VL.
+    with pytest.raises(compat.UnsupportedByDeployedVL):
+        compat.build_command(component, api, parameters={**live, "pVoiceService": "0x1"})
+    with pytest.raises(compat.UnsupportedByDeployedVL):
+        compat.build_command(component, api, parameters=live, output_pointer="NULL")
+    monkeypatch.setitem(component.options, "deployed_apis", WITHOUT_NULL_OUTPUT)
+    with pytest.raises(compat.UnsupportedByDeployedVL, match=operation):
+        compat.build_command(component, api, parameters=live)
+
+
+def test_get_voice_services_reply_with_entries_is_success():
+    reply = {"module": "voicehal", "action": "getParametersResponse",
+             "params": [{"name": "Device.Services.VoiceService.1.Enable", "value": True},
+                        {"name": "Device.Services.VoiceService.1.SIP.Client.1.Enable",
+                         "value": False}]}
+    result = {"output": "status: 0\n" + json.dumps(reply) + "\n", "returncode": 0}
+    out = compat.adapt_response(compat.LEGACY_GET_VOICE_SERVICES, result, request={})
+    assert out["output"] == "status: 0\nparameters: 2\n"
+    assert out["returncode"] == 0
+    assert out["raw_output"] == result["output"]
+
+
+@pytest.mark.parametrize("reply", [
+    {"Result": {"Status": "Failure"}},
+    {"action": "getParametersResponse", "error": "no such node"},
+    {"action": "getParametersResponse", "params": []},
+    {"action": "getParametersResponse"},
+])
+def test_get_voice_services_failure_replies_are_negative(reply):
+    out = compat.adapt_response(compat.LEGACY_GET_VOICE_SERVICES,
+                                {"output": json.dumps(reply), "returncode": 0})
+    assert out["output"] == "status: -1\nerror: HAL operation failed\n"
+    assert out["returncode"] == 1
+
+
+def test_get_voice_services_non_json_reply_is_left_untouched():
+    result = {"output": "status: -1\nerror: unknown API; use --list-apis\n", "returncode": 1}
+    assert compat.adapt_response(compat.LEGACY_GET_VOICE_SERVICES, result) is result
+
+
+def _json_arg(cmd):
+    return json.loads(next(a for a in _args(cmd) if a.startswith("--json="))[len("--json="):])
+
+
+@pytest.mark.parametrize("api, request_, expected", [
+    ("TelcoVoiceMgrHal_SetParamBool", {"HalName": "A.Enable", "bValue": 1},
+     {"name": "A.Enable", "value": True, "type": "boolean"}),
+    ("TelcoVoiceMgrHal_SetParamBool", {"HalName": "A.Enable", "bValue": 0},
+     {"name": "A.Enable", "value": False, "type": "boolean"}),
+    ("TelcoVoiceMgrHal_SetParamInt", {"HalName": "A.I", "iValue": -5},
+     {"name": "A.I", "value": -5, "type": "int"}),
+    ("TelcoVoiceMgrHal_SetParamULong", {"HalName": "A.U", "uValue": 7},
+     {"name": "A.U", "value": 7, "type": "unsignedInt"}),
+    ("TelcoVoiceMgrHal_SetParamString", {"HalName": "A.S", "sValue": "x y"},
+     {"name": "A.S", "value": "x y", "type": "string"}),
+    ("TelcoVoiceMgrHal_SetParam", {"pName": "A.Enable", "pType": 0, "pValue": "true"},
+     {"name": "A.Enable", "value": True, "type": "boolean"}),
+    ("TelcoVoiceMgrHal_SetParam", {"pName": "A.S", "pType": "string", "pValue": "v"},
+     {"name": "A.S", "value": "v", "type": "string"}),
+])
+def test_setters_are_translated_to_setparameters(component, api, request_, expected):
+    cmd = compat.build_command(component, api, json.dumps(request_), timeout_seconds=9)
+    assert "--api=setParameters" in _args(cmd)
+    assert _json_arg(cmd) == {"params": [expected]}
+    assert "--timeout=9" in _args(cmd)
+    flat = compat.build_command(component, api, parameters=request_)
+    assert _json_arg(flat) == {"params": [expected]}
+
+
+@pytest.mark.parametrize("api, kwargs", [
+    ("TelcoVoiceMgrHal_SetParamBool", {"parameters_json": json.dumps({"HalName": "A", "bValue": 2})}),
+    ("TelcoVoiceMgrHal_SetParamBool", {"parameters_json": json.dumps({"HalName": "A", "bValue": None})}),
+    ("TelcoVoiceMgrHal_SetParamBool", {"parameters_json": json.dumps({"HalName": "A", "bValue": 1}),
+                                       "output_pointer": "NULL"}),
+    ("TelcoVoiceMgrHal_SetParamULong", {"parameters": {"HalName": "A", "uValue": "ULONG_MAX"}}),
+    ("TelcoVoiceMgrHal_SetParamULong", {"parameters": {"HalName": "A", "uValue": -1}}),
+    ("TelcoVoiceMgrHal_SetParamString", {"parameters": {"HalName": "A", "sValue": None}}),
+    ("TelcoVoiceMgrHal_SetParam", {"parameters": {"pName": "A", "pType": 9, "pValue": "1"}}),
+    ("TelcoVoiceMgrHal_SetParam", {"parameters": {"pName": "A", "pValue": "1"}}),
+])
+def test_untranslatable_writes_raise(component, api, kwargs):
+    with pytest.raises(compat.UnsupportedByDeployedVL):
+        compat.build_command(component, api, **kwargs)
+
+
+@pytest.mark.parametrize("reply", [
+    {"module": "telcovoice", "action": "setParameters", "Result": {"Status": "Success"}},
+    # Observed on HUB6: the flashed VL echoes only the response action.
+    {"module": "voicehal", "version": "0.0.1", "reqId": "00000103",
+     "action": "setParametersResponse"},
+])
+def test_set_success_reply_becomes_status_zero(reply):
+    result = {"output": "status: 0\n" + json.dumps(reply) + "\n", "returncode": 0}
+    out = compat.adapt_response("TelcoVoiceMgrHal_SetParamBool", result,
+                                request={"HalName": "A", "bValue": 1})
+    assert out["output"] == "status: 0\n"
+    assert out["returncode"] == 0
+    assert out["raw_output"] == result["output"]
+
+
+@pytest.mark.parametrize("reply", [
+    {"Result": {"Status": "Failure"}},
+    {"module": "voicehal", "action": "setParametersResponse", "error": "write refused"},
+    {"module": "voicehal", "action": "setParameters"},
+])
+def test_set_failure_or_statusless_reply_is_negative(reply):
+    out = compat.adapt_response("TelcoVoiceMgrHal_SetParam",
+                                {"output": json.dumps(reply), "returncode": 0})
+    assert out["output"] == "status: -1\nerror: HAL operation failed\n"
+    assert out["returncode"] == 1
+
+
+def test_set_non_json_reply_is_left_untouched():
+    result = {"output": "status: -1\nerror: unknown API; use --list-apis\n", "returncode": 1}
+    assert compat.adapt_response("TelcoVoiceMgrHal_SetParamBool", result) is result
+    flat = {"output": "status: -1\nerror: invalid params array\n", "returncode": 1}
+    assert compat.adapt_response("TelcoVoiceMgrHal_SetParamBool", flat) is flat
+
+
+def test_get_reply_observed_on_hub6_is_flattened():
+    reply = {"module": "voicehal", "version": "0.0.1", "reqId": "00000102",
+             "action": "getParametersResponse",
+             "params": [{"name": "Device.Services.VoiceService.1.SIP.Client.1.Enable",
+                         "type": "boolean", "value": True}]}
+    result = {"output": "Response received (207 bytes)\n\n=== RESPONSE ===\nstatus: 0\n"
+              + json.dumps(reply) + "\n\n=== END ===\n", "returncode": 0}
+    out = compat.adapt_response(compat.LEGACY_GET, result,
+                                request={"name": "Device.Services.VoiceService.1.SIP.Client.1.Enable"})
+    assert out["output"] == ("status: 0\nname: Device.Services.VoiceService.1.SIP.Client.1.Enable\n"
+                             "type: 0\nvalue: true\n")
+
+
+def test_success_reply_is_flattened():
+    reply = {"module": "telcovoice", "action": "getParameters",
+             "params": [{"name": "A.B", "value": True, "type": "boolean"}],
+             "Result": {"Status": "Success"}}
+    result = {"output": "status: 0\n" + json.dumps(reply) + "\n", "returncode": 0}
+    out = compat.adapt_response(compat.LEGACY_GET, result, request={"name": "A.B"})
+    assert out["output"] == "status: 0\nname: A.B\ntype: 0\nvalue: true\n"
+    assert out["returncode"] == 0
+    assert out["raw_output"] == result["output"]
+
+
+@pytest.mark.parametrize("label, code", [("int", 1), ("unsignedInt", 2), ("string", 3)])
+def test_type_labels_map_to_suite_codes(label, code):
+    reply = {"params": [{"name": "N", "value": "7", "type": label}],
+             "Result": {"Status": "Success"}}
+    out = compat.adapt_response(compat.LEGACY_GET, {"output": json.dumps(reply), "returncode": 0})
+    assert f"type: {code}\n" in out["output"]
+
+
+def test_unknown_type_omits_type_field():
+    reply = {"params": [{"name": "N", "value": "x", "type": "mystery"}],
+             "Result": {"Status": "Success"}}
+    out = compat.adapt_response(compat.LEGACY_GET, {"output": json.dumps(reply), "returncode": 0})
+    assert "type:" not in out["output"]
+    assert "value: x\n" in out["output"]
+
+
+def test_hal_failure_reply_becomes_negative_contract():
+    reply = {"params": [], "Result": {"Status": "Failure"}}
+    out = compat.adapt_response(compat.LEGACY_GET, {"output": json.dumps(reply), "returncode": 0})
+    assert out["output"] == "status: -1\nerror: HAL operation failed\n"
+    assert out["returncode"] == 1
+
+
+def test_wrong_parameter_name_is_not_success():
+    reply = {"params": [{"name": "Other", "value": 1}], "Result": {"Status": "Success"}}
+    out = compat.adapt_response(compat.LEGACY_GET, {"output": json.dumps(reply), "returncode": 0},
+                                request={"name": "Wanted"})
+    assert "status: -1" in out["output"]
+
+
+def test_non_json_replies_are_left_untouched():
+    result = {"output": "status: -1\nerror: unknown API; use --list-apis\n", "returncode": 1}
+    assert compat.adapt_response(compat.LEGACY_GET, result) is result
+
+
+def test_other_apis_are_left_untouched():
+    result = {"output": '{"Result":{"Status":"Failure"}}', "returncode": 0}
+    assert compat.adapt_response("init", result) is result
+
+
+def test_parse_api_list_accepts_both_formats():
+    assert parse_api_list("status: 0\napi: init\napi: getEvents\n") == {"init", "getEvents"}
+    generic = "status: 0\ninit terminate getParameters setParameters getSchema subscribeEvent getEvents clearEvents\n"
+    assert parse_api_list(generic) == {
+        "init", "terminate", "getParameters", "setParameters", "getSchema",
+        "subscribeEvent", "getEvents", "clearEvents"}
+    assert parse_api_list("apis: init, getEvents") == {"init", "getEvents"}
+    assert parse_api_list("status: 0\n") == set()
+    # As printed by telcovoice_cli on HUB6: banner words are not API names.
+    banner = ("Response received (102 bytes)\n\n=== RESPONSE ===\nstatus: 0\n"
+              "init terminate getParameters setParameters getSchema subscribeEvent "
+              "getEvents clearEvents\n\n=== END ===\n")
+    assert parse_api_list(banner) == {
+        "init", "terminate", "getParameters", "setParameters", "getSchema",
+        "subscribeEvent", "getEvents", "clearEvents"}
+
+
+def test_expand_aliases_uses_only_supplied_component_mapping():
+    deployed = {"readState", "probe"}
+    aliases = {"LegacyRead": "readState", "LegacyWrite": "writeState"}
+    assert expand_aliases(deployed, aliases) == frozenset({
+        "readState", "probe", "LegacyRead",
+    })
+    assert deployed == {"readState", "probe"}
+    assert expand_aliases(deployed, {}) == frozenset(deployed)
+    assert expand_aliases({"getParameters"}, {}) == frozenset({"getParameters"})
+
+
+def test_expand_aliases_marks_legacy_names_deployed():
+    deployed = expand_aliases({"init", "getParameters", "getEvents"}, compat.API_ALIASES)
+    assert compat.LEGACY_GET in deployed
+    assert compat.LEGACY_GET_VOICE_SERVICES in deployed
+    assert "TelcoVoiceMgrHal_Init" in deployed
+    assert compat.LEGACY_INIT_DATA in deployed
+    assert compat.LEGACY_GET_INIT_DATA in deployed
+    assert set(compat.LEGACY_STAT_GETTERS) <= deployed
+    assert compat.LEGACY_EVENT_SUBSCRIBE not in deployed
+    assert "TelcoVoiceMgrHal_SetParam" not in deployed
+    with_set = expand_aliases({"setParameters"}, compat.API_ALIASES)
+    assert {"TelcoVoiceMgrHal_SetParam", "TelcoVoiceMgrHal_SetParamBool",
+            "TelcoVoiceMgrHal_SetParamInt", "TelcoVoiceMgrHal_SetParamULong",
+            "TelcoVoiceMgrHal_SetParamString"} <= with_set
+    assert compat.LEGACY_EVENT_SUBSCRIBE in expand_aliases({"subscribeEvent"}, compat.API_ALIASES)
+
+
+@pytest.mark.parametrize("request_", [{"bStatus": 1}, {"bStatus": True}, {"bStatus": "1"}])
+def test_init_data_true_is_translated_to_init(component, request_):
+    cmd = compat.build_command(component, compat.LEGACY_INIT_DATA, json.dumps(request_),
+                               timeout_seconds=30)
+    args = _args(cmd)
+    assert "--api=init" in args
+    assert not any(a.startswith("--json=") for a in args)
+    assert "--timeout=30" in args
+    assert "--api=init" in _args(compat.build_command(
+        component, compat.LEGACY_INIT_DATA, parameters=request_))
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"parameters_json": json.dumps({"bStatus": 1, "extra": 1})},
+    {"parameters_json": json.dumps({"bStatus": 1}), "output_pointer": "NULL"},
+    {"parameters_json": json.dumps({"bStatus": 2})},
+    {"parameters_json": "not json"},
+])
+def test_untranslatable_init_data_raises(component, kwargs):
+    with pytest.raises(compat.UnsupportedByDeployedVL):
+        compat.build_command(component, compat.LEGACY_INIT_DATA, **kwargs)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"parameters_json": json.dumps({"bStatus": 0})},
+    {"parameters": {"bStatus": False}},
+    {"parameters": {"bStatus": "0"}},
+])
+def test_init_data_false_uses_initdata_when_deployed(component, kwargs, monkeypatch):
+    monkeypatch.setitem(component.options, "deployed_apis",
+                        frozenset({"init", "initData", "getParameters"}))
+    cmd = compat.build_command(component, compat.LEGACY_INIT_DATA, timeout_seconds=30, **kwargs)
+    args = _args(cmd)
+    assert "--api=initData" in args
+    assert _json_arg(cmd) == {"status": False}
+    assert "--timeout=30" in args
+    # Discovery unavailable: the request is attempted and fails visibly on the DUT.
+    monkeypatch.delitem(component.options, "deployed_apis", raising=False)
+    assert "--api=initData" in _args(
+        compat.build_command(component, compat.LEGACY_INIT_DATA, **kwargs))
+
+
+def test_init_data_false_skips_without_deployed_initdata(component, monkeypatch):
+    monkeypatch.setitem(component.options, "deployed_apis",
+                        frozenset({"init", "terminate", "getParameters", "setParameters"}))
+    with pytest.raises(compat.UnsupportedByDeployedVL, match="initData"):
+        compat.build_command(component, compat.LEGACY_INIT_DATA, parameters={"bStatus": 0})
+    # bStatus=1 keeps using init regardless of initData availability.
+    assert "--api=init" in _args(
+        compat.build_command(component, compat.LEGACY_INIT_DATA, parameters={"bStatus": 1}))
+
+
+def test_init_data_flat_reply_is_left_untouched():
+    result = {"output": "status: 0\ninitialized: true\n", "returncode": 0}
+    assert compat.adapt_response(compat.LEGACY_INIT_DATA, result, request={"bStatus": 1}) is result
+
+
+def test_get_init_data_is_translated_to_subtree_read(component):
+    cmd = compat.build_command(component, compat.LEGACY_GET_INIT_DATA)
+    assert "--api=getParameters" in _args(cmd)
+    assert _json_arg(cmd) == {"params": [{"name": "Device.Services.VoiceService."}]}
+    with pytest.raises(compat.UnsupportedByDeployedVL):
+        compat.build_command(component, compat.LEGACY_GET_INIT_DATA, parameters={"x": 1})
+    reply = {"action": "getParametersResponse",
+             "params": [{"name": "Device.Services.VoiceService.1.Enable", "value": True}]}
+    out = compat.adapt_response(compat.LEGACY_GET_INIT_DATA,
+                                {"output": json.dumps(reply), "returncode": 0}, request={})
+    assert out["output"] == "status: 0\nparameters: 1\n"
+
+
+@pytest.mark.parametrize("api", compat.LEGACY_STAT_GETTERS)
+def test_stat_getters_are_translated_to_single_read(component, api):
+    name = "Device.Services.VoiceService.1.CallControl.Line.1.Stats.RTP.PacketsReceived"
+    cmd = compat.build_command(component, api, json.dumps({"param_name": name}))
+    assert "--api=getParameters" in _args(cmd)
+    assert _json_arg(cmd) == {"params": [{"name": name}]}
+    # A NULL name is forwarded as JSON null (the VL rejects it); the wrong key is not.
+    assert _json_arg(compat.build_command(
+        component, api, parameters={"param_name": None})) == {"params": [{"name": None}]}
+    for kwargs in ({"parameters": {"name": name}},
+                   {"parameters": {"param_name": name, "extra": 1}}):
+        with pytest.raises(compat.UnsupportedByDeployedVL):
+            compat.build_command(component, api, **kwargs)
+    reply = {"action": "getParametersResponse",
+             "params": [{"name": name, "type": "unsignedInt", "value": 42}]}
+    out = compat.adapt_response(api, {"output": json.dumps(reply), "returncode": 0},
+                                request={"param_name": name})
+    assert out["output"] == f"status: 0\nname: {name}\ntype: 2\nvalue: 42\n"
+    wrong = compat.adapt_response(api, {"output": json.dumps(reply), "returncode": 0},
+                                  request={"param_name": "Other"})
+    assert wrong["output"] == "status: -1\nerror: HAL operation failed\n"
+
+
+@pytest.mark.parametrize("kind", compat.NOTIFICATION_TYPES)
+def test_event_subscribe_is_translated_to_subscribe_event(component, kind):
+    name = "Device.Services.VoiceService.1.X_RDK_Firewall_Rule_Data"
+    request_ = {"callback": "ENABLE", "event_name": name, "event_notification_type": kind}
+    cmd = compat.build_command(component, compat.LEGACY_EVENT_SUBSCRIBE, json.dumps(request_))
+    assert "--api=subscribeEvent" in _args(cmd)
+    assert _json_arg(cmd) == {"name": name, "notificationType": kind}
+    result = {"output": "status: 0\nsubscription submitted\n", "returncode": 0}
+    assert compat.adapt_response(compat.LEGACY_EVENT_SUBSCRIBE, result, request=request_) is result
+
+
+REJECTION = {"output": "status: -1\nerror: invalid params array\n", "returncode": 2}
+SUBSCRIBE_REJECTION = {"output": "status: -1\nerror: invalid or unknown API fields\n",
+                       "returncode": 2}
+
+
+@pytest.mark.parametrize("api", compat.LEGACY_STAT_GETTERS + (compat.LEGACY_GET,))
+def test_null_name_read_is_forwarded_and_rejection_is_hal_failure(component, api):
+    key = compat._read_key(api)
+    cmd = compat.build_command(component, api, json.dumps({key: None}))
+    assert "--api=getParameters" in _args(cmd)
+    assert _json_arg(cmd) == {"params": [{"name": None}]}
+    adapted = compat.adapt_response(api, REJECTION, request={key: None})
+    assert adapted["output"] == "status: -1\nerror: HAL operation failed\n"
+    assert adapted["returncode"] == 1
+    assert "NULL" in adapted["compat_reason"]
+    # A string name never qualifies: the same reply stays untouched.
+    assert compat.adapt_response(api, REJECTION, request={key: "Device.Services.X"}) is REJECTION
+    assert compat.adapt_response(api, REJECTION) is REJECTION
+
+
+@pytest.mark.parametrize("request_", [
+    {"callback": None, "event_name": "Device.Services.VoiceService.1.X_RDK_Firewall_Rule_Data",
+     "event_notification_type": "onChange"},
+    {"callback": "ENABLE", "event_name": None, "event_notification_type": "onChange"},
+    {"callback": "ENABLE", "event_name": "Device.Services.VoiceService.1.X_RDK_Firewall_Rule_Data",
+     "event_notification_type": "bogus"},
+])
+def test_event_subscribe_parameter_rejection_is_hal_failure(request_):
+    adapted = compat.adapt_response(compat.LEGACY_EVENT_SUBSCRIBE, SUBSCRIBE_REJECTION,
+                                    request=request_)
+    assert adapted["output"] == "status: -1\nerror: HAL operation failed\n"
+    assert adapted["returncode"] == 1
+    good = {"callback": "ENABLE", "event_notification_type": "onChange",
+            "event_name": "Device.Services.VoiceService.1.X_RDK_Firewall_Rule_Data"}
+    assert compat.adapt_response(compat.LEGACY_EVENT_SUBSCRIBE, SUBSCRIBE_REJECTION,
+                                 request=good) is SUBSCRIBE_REJECTION
+
+
+def test_firewall_recorder_cases_are_runnable_and_preserve_inputs(component):
+    cases = [case for case in CASES if case.api == compat.LEGACY_FIREWALL_CB]
+    assert len(cases) == 4
+    assert [(case.category, case.case_id) for case in cases] == [
+        ("valid", 1), ("valid", 2), ("invalid", 1), ("invalid", 2),
+    ]
+    for case in cases:
+        assert not case.reason
+        assert case.expected == 0
+        kwargs = _request_kwargs(case.api, case.parameters)
+        command = compat.build_command(component, case.api, kwargs["parameters_json"])
+        assert _json_arg(command) == case.parameters
+    message = cases[0].parameters["msg"]
+    assert json.loads(message) == {"recorder_probe": 'quoted "value" and \\path'}
+    assert cases[0].parameters["len"] == len(message.encode("utf-8"))
+
+
+@pytest.mark.parametrize("case", [
+    case for case in CASES if case.api == compat.LEGACY_FIREWALL_CB
+])
+def test_firewall_recorder_snapshot_assertions(case):
+    message, length = case.parameters["msg"], case.parameters["len"]
+    recorded = message[:length] if message is not None and length > 0 else ""
+    result = {"output": f"status: 0\nevents: 7\nlast_msg: {recorded}\n",
+              "returncode": 0}
+    _check_firewall_recording(result, case.parameters)
+    with pytest.raises(AssertionError):
+        _check_firewall_recording(
+            {**result, "output": "status: 0\nevents: 7\nlast_msg: corrupted\n"},
+            case.parameters)
+    with pytest.raises(AssertionError):
+        _check_firewall_recording(
+            {**result, "output": f"status: 0\nevents: 0\nlast_msg: {recorded}\n"},
+            case.parameters)
+
+
+@pytest.mark.parametrize("request_", [{"msg": None, "len": 0},
+                                      {"msg": "not-json", "len": 8},
+                                      {"msg": "{}", "len": -1}])
+def test_firewall_callback_is_translated_to_firewall_rule_data(component, request_):
+    cmd = compat.build_command(component, compat.LEGACY_FIREWALL_CB, json.dumps(request_))
+    assert "--api=firewallRuleData" in _args(cmd)
+    assert _json_arg(cmd) == request_
+    result = {"output": "status: 0\nevents: 1\nlast_msg: \n", "returncode": 0}
+    assert compat.adapt_response(compat.LEGACY_FIREWALL_CB, result, request=request_) is result
+    assert compat.LEGACY_FIREWALL_CB in expand_aliases({"firewallRuleData"}, compat.API_ALIASES)
+
+
+@pytest.mark.parametrize("request_", [{"msg": 5, "len": 0}, {"msg": "x"},
+                                      {"msg": "x", "len": "8"}, {"msg": "x", "len": True}])
+def test_firewall_callback_rejects_unrepresentable_shapes(component, request_):
+    with pytest.raises(compat.UnsupportedByDeployedVL):
+        compat.build_command(component, compat.LEGACY_FIREWALL_CB, json.dumps(request_))
+
+
+@pytest.mark.parametrize("request_", [
+    {"callback": "DISABLE", "event_name": "Device.Services.VoiceService.1.X_RDK_Firewall_Rule_Data",
+     "event_notification_type": "onChange"},
+    {"callback": "ENABLE", "event_name": 7, "event_notification_type": "onChange"},
+    {"callback": "ENABLE", "event_name": "Device.Services.VoiceService.1.X_RDK_Firewall_Rule_Data"},
+])
+def test_untranslatable_event_subscribe_raises(component, request_):
+    with pytest.raises(compat.UnsupportedByDeployedVL):
+        compat.build_command(component, compat.LEGACY_EVENT_SUBSCRIBE, parameters=request_)
+
+
+@pytest.mark.parametrize("request_, payload", [
+    ({"callback": "NULL", "event_name": "Device.Services.VoiceService.1.X_RDK_Firewall_Rule_Data",
+      "event_notification_type": "onChange"},
+     {"name": "Device.Services.VoiceService.1.X_RDK_Firewall_Rule_Data",
+      "notificationType": "onChange", "callback": None}),
+    ({"callback": "ENABLE", "event_name": None, "event_notification_type": "onChange"},
+     {"name": None, "notificationType": "onChange"}),
+    ({"callback": "ENABLE", "event_name": "Device.Services.VoiceService.1.X_RDK_Firewall_Rule_Data",
+      "event_notification_type": "invalid"},
+     {"name": "Device.Services.VoiceService.1.X_RDK_Firewall_Rule_Data",
+      "notificationType": "invalid"}),
+])
+def test_rejectable_event_subscribe_is_forwarded_to_the_vl(component, request_, payload):
+    """NULL callback/name and unknown notification types reach subscribeEvent so
+    the dispatcher answers status -1 instead of the host skipping the case."""
+    cmd = compat.build_command(component, compat.LEGACY_EVENT_SUBSCRIBE, parameters=request_)
+    args = _args(cmd)
+    assert "--api=subscribeEvent" in args
+    sent = next(a for a in args if a.startswith("--json="))[len("--json="):]
+    assert json.loads(sent) == payload
+
+
+_FIREWALL = "Device.Services.VoiceService.1.X_RDK_Firewall_Rule_Data"
+
+
+def test_send_json_request_alias_follows_getparameters():
+    assert compat.LEGACY_SEND_JSON in expand_aliases({"getParameters"}, compat.API_ALIASES)
+    assert compat.LEGACY_SEND_JSON not in expand_aliases({"init"}, compat.API_ALIASES)
+
+
+def test_send_json_getparameters_is_translated(component):
+    request_ = {"action": "getParameters", "name": _FIREWALL, "type": None, "value": None}
+    cmd = compat.build_command(component, compat.LEGACY_SEND_JSON, json.dumps(request_))
+    assert "--api=getParameters" in _args(cmd)
+    assert _json_arg(cmd) == {"params": [{"name": _FIREWALL}]}
+
+
+def test_send_json_getschema_is_argumentless(component, monkeypatch):
+    monkeypatch.setitem(component.options, "deployed_apis", frozenset({"getSchema"}))
+    request_ = {"action": "getSchema", "name": _FIREWALL, "type": None, "value": None}
+    cmd = compat.build_command(component, compat.LEGACY_SEND_JSON, parameters=request_)
+    assert "--api=getSchema" in _args(cmd)
+    assert not any(arg.startswith("--json") for arg in _args(cmd))
+
+
+def test_send_json_action_absent_on_deployed_vl_raises(component, monkeypatch):
+    monkeypatch.setitem(component.options, "deployed_apis",
+                        frozenset({"getParameters", "getSchema"}))
+    with pytest.raises(compat.UnsupportedByDeployedVL):
+        compat.build_command(component, compat.LEGACY_SEND_JSON,
+                             parameters={"action": "getActiveSubscriptions", "name": _FIREWALL})
+
+
+@pytest.mark.parametrize("request_", [
+    {"action": None, "name": None, "type": None, "value": None},
+    {},
+    {"action": "unknownAction"},
+    {"action": "setParameters", "name": _FIREWALL, "type": None, "value": None},
+    {"action": "subscribeEvent", "name": _FIREWALL, "type": None, "value": None},
+    {"action": "getParameters", "name": None},
+    {"action": "getParameters", "name": _FIREWALL, "type": "string", "value": "x"},
+])
+def test_untranslatable_send_json_raises(component, request_):
+    with pytest.raises(compat.UnsupportedByDeployedVL):
+        compat.build_command(component, compat.LEGACY_SEND_JSON, parameters=request_)
+    with pytest.raises(compat.UnsupportedByDeployedVL):
+        compat.build_command(component, compat.LEGACY_SEND_JSON, parameters=request_,
+                             output_pointer="NULL")
+
+
+def test_send_json_served_reply_is_left_untouched():
+    reply = {"action": "getParametersResponse", "params": [{"name": _FIREWALL, "value": ""}]}
+    result = {"output": "status: 0\n" + json.dumps(reply) + "\n", "returncode": 0}
+    assert compat.adapt_response(compat.LEGACY_SEND_JSON, result) is result
+
+
+@pytest.mark.parametrize("reply", [
+    {"Result": {"Status": "Failure"}},
+    {"action": "getParametersResponse", "error": "no such parameter"},
+])
+def test_send_json_failed_reply_is_negative(reply):
+    result = {"output": "status: 0\n" + json.dumps(reply) + "\n", "returncode": 0}
+    adapted = compat.adapt_response(compat.LEGACY_SEND_JSON, result)
+    assert adapted["output"] == "status: -1\nerror: HAL operation failed\n"
+    assert adapted["returncode"] == 1
+
+
+def test_telcovoice_cmake_defaults_to_dml():
+    """SDK builds must not silently omit the call-control DML operations."""
+    source = (ROOT / "components/telcovoice/CMakeLists.txt").read_text()
+    assert re.search(
+        r'option\(TELCOVOICE_VL_WITH_DML\s+"[^"]+"\s+ON\s*\)', source,
+    )
+    assert "if(TELCOVOICE_VL_WITH_DML)" in source
+    assert "add_compile_definitions(TELCOVOICE_VL_WITH_DML)" in source
+    dispatcher = (
+        ROOT / "components/telcovoice/dispatcher/src/telcovoicehal_apis.c"
+    ).read_text()
+    assert re.search(
+        r'#ifdef TELCOVOICE_VL_WITH_DML\s+'
+        r'" addCallCtrlOutMap addCallCtrlNumberingPlan setLinkUp"\s+#endif',
+        dispatcher,
+    )
+    assert 'else if (!strcmp(api, "setLinkUp"))' in dispatcher
+    assert "TelcoVoiceMgrHal_SetLinkUp((ULONG)number" in dispatcher
+
+
+def test_telcovoice_cmake_requires_real_dml_dependencies():
+    """Source-level guard: DML remains linked to the real SDK, not a stub."""
+    source = (ROOT / "components/telcovoice/CMakeLists.txt").read_text()
+    for dependency in (
+        "telcovoicemgr_dml_hal.h", "NAMES telcovoicemgr_hal",
+        "NAMES ccsp_common",
+    ):
+        assert dependency in source
+    assert 'message(FATAL_ERROR' in source
+    assert '${TELCOVOICE_DML_INCLUDE_DIRS}' in source
+    assert '${TELCOVOICE_DML_LIBRARIES}' in source
+
+
+# --- Response validation regressions -------------------------------------
+# Guard rails that adapt_response never turns a CLI/HAL failure into a pass.
+
+_REGRESSION_APIS = [compat.LEGACY_GET, compat.LEGACY_GET_VOICE_SERVICES, compat.LEGACY_SET]
+
+
+@pytest.mark.parametrize("api, name_key", [
+    ("TelcoVoiceHal_GetCallLogStats", "param_name"),
+    ("TelcoVoiceMgrHal_GetCallLogData", "ParamName"),
+])
+@pytest.mark.parametrize("stage, reason", [
+    ("initialization or API preparation", "JSON HAL configuration could not be loaded"),
+    ("request creation", "JSON HAL request header creation failed"),
+    ("request exchange", "JSON HAL send/reply failed; inspect vendor callback and transport logs"),
+    ("request exchange", "JSON HAL exchange returned no reply"),
+    ("request exchange", "JSON HAL reply has no valid action"),
+    ("request exchange", "vendor result has no decodable status"),
+    ("request exchange", "vendor returned an unsuccessful result"),
+    ("request exchange", "vendor returned result instead of the requested response action"),
+    ("request exchange", "vendor reply action differs from the requested response action"),
+])
+def test_call_log_diagnostics_are_not_masked(api, name_key, stage, reason):
+    request = {name_key: PREFIX + "CallLog.1.Session.1.Source.RTP.ReceiveInterarrivalJitter"}
+    if api == "TelcoVoiceMgrHal_GetCallLogData":
+        request["handle"] = "LIVE_HANDLE"
+    result = {
+        "returncode": 1,
+        "output": (
+            "status: -1\n"
+            "error: JSON HAL initialization, transport, or vendor result failure\n"
+            f"stage: {stage}\nreason: {reason}\n"
+        ),
+    }
+    assert compat.adapt_response(api, result, request=request) is result
+    assert _text(result["output"], "stage") == stage
+    assert _text(result["output"], "reason") == reason
+    # A failed exchange must fail both a positive read and a negative-input
+    # contract, rather than being relabelled as an expected HAL rejection.
+    with pytest.raises(AssertionError):
+        _check(result, 0)
+    with pytest.raises(AssertionError):
+        _check(result, -1)
+
+
+def _success_reply_for(api):
+    if api == compat.LEGACY_SET:
+        return {"action": "setParametersResponse"}
+    return {
+        "action": "getParametersResponse",
+        "params": [{"name": compat.VOICE_SERVICES_QUERY + "1.Enable",
+                    "type": "boolean", "value": True}],
+    }
+
+
+@pytest.mark.parametrize("api", _REGRESSION_APIS)
+@pytest.mark.parametrize("returncode, status", [(1, 0), (2, 0), (0, -1), (0, 1)])
+def test_cli_failure_is_not_overridden(api, returncode, status):
+    result = {"returncode": returncode,
+              "output": f"status: {status}\n" + json.dumps(_success_reply_for(api))}
+    assert compat.adapt_response(api, result) is result
+
+
+@pytest.mark.parametrize("api", _REGRESSION_APIS)
+@pytest.mark.parametrize("action", ["getSchemaResponse", "initResponse", "", 7])
+def test_unrelated_action_cannot_pass(api, action):
+    reply = _success_reply_for(api)
+    reply.update(action=action, Result={"Status": "Success"})
+    out = compat.adapt_response(api, {"returncode": 0, "output": json.dumps(reply)})
+    assert out["returncode"] == 1
+    assert "does not match" in out["compat_reason"]
+
+
+@pytest.mark.parametrize("api", _REGRESSION_APIS)
+@pytest.mark.parametrize("key", ["error", "Error", "fault", "Fault"])
+def test_explicit_fault_overrides_success_status(api, key):
+    reply = _success_reply_for(api)
+    reply.update(Result={"Status": "Success"})
+    reply[key] = "vendor rejected operation"
+    out = compat.adapt_response(api, {"returncode": 0, "output": json.dumps(reply)})
+    assert out["returncode"] == 1
+    assert "HAL operation failed" in out["output"]
+
+
+def test_empty_getter_remains_failure_with_requested_name():
+    name = compat.VOICE_SERVICES_QUERY + "1.Alias"
+    raw = json.dumps({"action": "getParametersResponse", "params": []})
+    out = compat.adapt_response(
+        compat.LEGACY_GET, {"returncode": 0, "output": raw}, request={"name": name})
+    assert out["returncode"] == 1
+    assert name in out["compat_reason"]
+    assert "vendor getter support" in out["compat_reason"]
+    assert out["raw_output"] == raw
+
+
+def test_wrong_subtree_cannot_pass():
+    reply = {"action": "getParametersResponse",
+             "params": [{"name": "Device.DeviceInfo.ModelName", "value": "x"}]}
+    out = compat.adapt_response(
+        compat.LEGACY_GET_VOICE_SERVICES,
+        {"returncode": 0, "output": json.dumps(reply)})
+    assert out["returncode"] == 1
+
+
+def test_large_subtree_is_adapted_without_dropping_raw_reply():
+    reply = {"action": "getParametersResponse",
+             "params": [{"name": compat.VOICE_SERVICES_QUERY + f"1.Test.{i}",
+                         "type": "string", "value": "x" * 100}
+                        for i in range(500)]}
+    raw = "status: 0\n" + json.dumps(reply)
+    assert len(raw) > 8192
+    out = compat.adapt_response(
+        compat.LEGACY_GET_VOICE_SERVICES, {"returncode": 0, "output": raw})
+    assert out["output"] == "status: 0\nparameters: 500\n"
+    assert out["raw_output"] == raw
+
+
+# =============================================================================
+# Host-only tests of the TelcoVoice C frame transport (components/telcovoice),
+# compiled with cc on the test controller; no vendor HAL needed.
+# =============================================================================
+
+_C_SOURCES = ROOT / "components" / "telcovoice"
+MAGIC = 0x54564831
+REQUEST, RESPONSE = 3, 4
+MAX_REQUEST, MAX_RESPONSE = 8192, 1024 * 1024
+
+
+@pytest.fixture(scope="module")
+def transport(tmp_path_factory):
+    library = tmp_path_factory.mktemp("telcovoice-transport") / "transport.so"
+    subprocess.run(
+        ["cc", "-std=c99", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
+         "-I" + str(_C_SOURCES / "cli"),
+         "-I" + str(_C_SOURCES / "dispatcher/include"),
+         str(_C_SOURCES / "dispatcher/src/vl_transport.c"), "-o", str(library)],
+        check=True, capture_output=True, text=True)
+    lib = ctypes.CDLL(str(library), use_errno=True)
+    lib.vl_send_frame.argtypes = [
+        ctypes.c_int, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_void_p, ctypes.c_uint32]
+    lib.vl_send_frame.restype = ctypes.c_int
+    lib.vl_recv_frame.argtypes = [
+        ctypes.c_int, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
+    lib.vl_recv_frame.restype = ctypes.c_int
+    return lib
+
+
+@pytest.mark.parametrize("kind, length", [
+    (REQUEST, MAX_REQUEST), (RESPONSE, MAX_REQUEST + 1),
+    (RESPONSE, 128 * 1024), (RESPONSE, MAX_RESPONSE),
+])
+def test_frame_round_trip(transport, kind, length):
+    payload = b"x" * (length - 1) + b"\0"
+    received = ctypes.create_string_buffer(length)
+    size = ctypes.c_uint32()
+    sender, receiver = socket.socketpair()
+    with sender, receiver, ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            transport.vl_recv_frame, receiver.fileno(), MAGIC, kind,
+            received, length, ctypes.byref(size))
+        assert transport.vl_send_frame(sender.fileno(), MAGIC, kind, payload, length) == 0
+        assert future.result(timeout=15) == 0
+    assert size.value == length
+    assert received.raw == payload
+
+
+@pytest.mark.parametrize("kind, length", [
+    (REQUEST, MAX_REQUEST + 1), (RESPONSE, MAX_RESPONSE + 1),
+])
+def test_send_rejects_oversized_frame(transport, kind, length):
+    assert transport.vl_send_frame(-1, MAGIC, kind, b"x", length) == -1
+    assert ctypes.get_errno() == errno.EINVAL
+
+
+@pytest.mark.parametrize("kind, length, capacity", [
+    (REQUEST, MAX_REQUEST + 1, MAX_RESPONSE),
+    (RESPONSE, MAX_RESPONSE + 1, MAX_RESPONSE),
+    (RESPONSE, 4096, 2048),
+])
+def test_receive_rejects_oversized_header_before_ack(transport, kind, length, capacity):
+    sender, receiver = socket.socketpair()
+    buffer = ctypes.create_string_buffer(capacity)
+    size = ctypes.c_uint32()
+    with sender, receiver:
+        sender.sendall(struct.pack("!III", MAGIC, kind, length))
+        assert transport.vl_recv_frame(
+            receiver.fileno(), MAGIC, kind, buffer, capacity, ctypes.byref(size)) == -1
+        assert ctypes.get_errno() == errno.EPROTO
+
+
+def test_cli_and_server_compile():
+    subprocess.run(
+        ["cc", "-std=c99", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
+         "-I" + str(_C_SOURCES / "cli"),
+         "-I" + str(_C_SOURCES / "dispatcher/include"),
+         str(_C_SOURCES / "cli/telcovoice_vl_cli.c"),
+         str(_C_SOURCES / "dispatcher/src/vl_server.c")],
+        check=True, capture_output=True, text=True)
+
+
+def test_compiled_cli_receives_large_response(tmp_path):
+    cli = tmp_path / "telcovoice_cli"
+    subprocess.run(
+        ["cc", "-std=c99", "-Wall", "-Wextra", "-Werror",
+         "-I" + str(_C_SOURCES / "cli"),
+         "-I" + str(_C_SOURCES / "dispatcher/include"),
+         str(_C_SOURCES / "cli/telcovoice_vl_cli.c"),
+         str(_C_SOURCES / "dispatcher/src/vl_transport.c"), "-o", str(cli)],
+        check=True, capture_output=True, text=True)
+    # Keep the Unix socket path independent of pytest's potentially long path.
+    with tempfile.TemporaryDirectory(prefix="tv-cli-") as directory:
+        path = directory + "/vl.sock"
+        body = b"status: 0\n" + b"x" * (128 * 1024) + b"\n"
+        payload = b"\0" + body + b"\0"
+
+        def read_exact(connection, length):
+            chunks = bytearray()
+            while len(chunks) < length:
+                chunk = connection.recv(length - len(chunks))
+                assert chunk, "CLI disconnected before completing its frame"
+                chunks.extend(chunk)
+            return bytes(chunks)
+
+        def serve(listener):
+            connection, _ = listener.accept()
+            with connection:
+                connection.settimeout(5)
+                magic, kind, length = struct.unpack("!III", read_exact(connection, 12))
+                assert (magic, kind) == (MAGIC, REQUEST)
+                assert length <= MAX_REQUEST
+                connection.sendall(struct.pack("!III", MAGIC, 2, 0))
+                assert b"--list-apis" in read_exact(connection, length)
+                connection.sendall(struct.pack("!III", MAGIC, RESPONSE, len(payload)))
+                assert read_exact(connection, 12) == struct.pack("!III", MAGIC, 2, 0)
+                connection.sendall(payload)
+
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.settimeout(5)
+            listener.bind(path)
+            listener.listen(1)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(serve, listener)
+                result = subprocess.run(
+                    [str(cli), "--socket=" + path, "--list-apis"],
+                    capture_output=True, timeout=10)
+                future.result(timeout=10)
+        assert result.returncode == 0, result.stderr
+        assert body in result.stdout
+
+
+def main(argv=None):
+    import argparse
+    import os
+    parser = argparse.ArgumentParser(
+        prog="test_telcovoice_l1.py", description="TelcoVoice DUT tooling (see module header).")
+    parser.add_argument("--config", default=os.environ.get("RAFT_CONFIG"),
+                        help="RAFT rack config (default: $RAFT_CONFIG, else configs/rack.yml)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    get = sub.add_parser("get", help="read one parameter")
+    get.add_argument("name")
+    get.set_defaults(func=cli_param)
+    put = sub.add_parser("set", help="write one parameter")
+    put.add_argument("name")
+    put.add_argument("type", choices=sorted(TYPED))
+    put.add_argument("value")
+    put.set_defaults(func=cli_param)
+
+    for name, func, doc in (("probe-getters", cli_probe_getters, "live getter support probe"),
+                            ("probe-setters", cli_probe_setters, "live setter support probe")):
+        probe = sub.add_parser(name, help=doc, description=func.__doc__)
+        probe.add_argument("--timeout", type=int, default=60, help="seconds per DUT exchange")
+        probe.add_argument("--names-file", help="extra parameter names, one per line")
+        if name == "probe-getters":
+            probe.add_argument("--batch", type=int, default=20, help="names per getParameters request")
+            probe.add_argument("--no-schema", action="store_true", help="skip the getSchema step")
+        else:
+            probe.add_argument("--api", choices=("Bool", "Int", "ULong", "String"))
+            probe.add_argument("--allow-dut-state-changes", action="store_true",
+                               help="send the same-value setParameters writes (otherwise read-only)")
+        probe.set_defaults(func=func)
+
+    for name, func in (("reclassify-getters", cli_reclassify_getters),
+                       ("reclassify-setters", cli_reclassify_setters)):
+        rec = sub.add_parser(name, help=func.__doc__.splitlines()[0], description=func.__doc__)
+        rec.add_argument("--json", default=str(REGISTRATION.profile))
+        rec.add_argument("--report", help="probe report.json")
+        rec.add_argument("--dut-output", help="file with 'SUPPORTED <name>' / 'NOT_SUPPORTED <name>' lines")
+        rec.add_argument("--dry-run", action="store_true")
+        rec.set_defaults(func=func)
+
+    args = parser.parse_args(argv)
+    if args.command.startswith("reclassify") and not (args.report or args.dut_output):
+        parser.error("provide --report or --dut-output")
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
