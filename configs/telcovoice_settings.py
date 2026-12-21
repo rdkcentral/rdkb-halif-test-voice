@@ -1,3 +1,21 @@
+# If not stated otherwise in this file or this component's LICENSE file the
+# following copyright and licenses apply:
+#
+# Copyright 2026 RDK Management
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
 """TelcoVoice registration, DUT profile policy, and deployed-VL compatibility.
 
 The shared controller discovers ``create_component`` from this settings module.
@@ -70,7 +88,10 @@ translated requests exercise the json-hal server through the same socket the
 tests already use, i.e. the same path ``dmcli eRT setv/getv`` ends up on.
 """
 import json
+import os
 import re
+import shlex
+import warnings
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -1042,6 +1063,291 @@ def adapt_response(api, result, *, request=None):
     lines.append("value: " + _flat_value(entry.get("value", entry.get("Value"))))
     return {**result, "raw_output": output, "returncode": 0,
             "output": "\n".join(lines) + "\n"}
+
+
+# HAL schema inventories describe legal requests, not live DUT capabilities.
+# Table patterns use instance 1 rather than discovering provisioned instances.
+GET = LEGACY_GET
+SET = LEGACY_SET
+TYPES = {
+    "boolean": ("Bool", "bValue", 0),
+    "int": ("Int", "iValue", 1),
+    "integer": ("Int", "iValue", 1),
+    "long": ("Int", "iValue", 1),
+    "unsignedInt": ("ULong", "uValue", 2),
+    "unsignedLong": ("ULong", "uValue", 2),
+    "string": ("String", "sValue", 3),
+}
+
+
+def load_schema(options, root, read_remote=None):
+    """Load an explicit host copy, or read config + schema through RAFT.
+
+    TELCOVOICE_HAL_SCHEMA overrides the topology's hal_schema_path (host path).
+    With RAFT_CONFIG, absent a host override, paths in the manager configuration
+    are device paths. Without either, retain the legacy offline inventory.
+    """
+    local = os.environ.get("TELCOVOICE_HAL_SCHEMA") or options.get("hal_schema_path")
+    if local:
+        path = Path(local).expanduser()
+        if not path.is_absolute():
+            path = Path(root) / path
+        document = json.loads(path.read_text(encoding="utf-8"))
+    elif os.environ.get("RAFT_CONFIG") or read_remote is not None:
+        if read_remote is None:
+            from framework.raft.execution import RaftEnvironment
+            read_remote = RaftEnvironment(
+                os.environ["RAFT_CONFIG"], "telcovoice"
+            ).run_command_result
+
+        def read(path):
+            if not isinstance(path, str) or not path.startswith("/") or "\0" in path:
+                raise ValueError("Schema/config must have an absolute device path")
+            result = read_remote("cat " + shlex.quote(path), timeout=120)
+            if result["returncode"] != 0:
+                raise ValueError(f"Cannot read TelcoVoice device file: {path}")
+            return json.loads(result["output"])
+
+        config = read(options["conf_file"])
+        document = read(config["hal_schema_path"])
+    else:
+        return None
+    if not isinstance(document, dict) or not isinstance(document.get("definitions"), dict):
+        raise ValueError("TelcoVoice schema requires a definitions mapping")
+    return document
+
+
+def _resolve(schema, node, trail=()):
+    if "$ref" not in node:
+        return node
+    ref = node["$ref"]
+    if not ref.startswith("#/definitions/") or ref in trail:
+        raise ValueError(f"Unsupported or cyclic schema reference: {ref}")
+    key = ref[len("#/definitions/"):].replace("~1", "/").replace("~0", "~")
+    if key not in schema["definitions"]:
+        raise ValueError(f"Missing schema definition: {key}")
+    return _resolve(schema, schema["definitions"][key], (*trail, ref))
+
+
+def _entries(schema, node, trail=()):
+    ref = node.get("$ref")
+    if ref is not None:
+        if ref in trail:
+            raise ValueError(f"Cyclic schema action list: {ref}")
+        if ref.startswith("#/definitions/") and ref[len("#/definitions/"):] not in schema["definitions"]:
+            warnings.warn(f"Excluded unresolved HAL schema entry: {ref}",
+                          UserWarning, stacklevel=2)
+            return
+        resolved = _resolve(schema, node, trail)
+        yield from _entries(schema, resolved, (*trail, ref))
+        return
+    node = _resolve(schema, node, trail)
+    if "anyOf" in node:
+        for item in node["anyOf"]:
+            yield from _entries(schema, item, trail)
+    else:
+        yield node
+
+
+def _name(properties, index):
+    declaration = properties["name"]
+    if "const" in declaration:
+        return declaration["const"]
+    pattern = declaration.get("pattern", "")
+    # Only materialize the simple anchored literal/digit patterns used by the
+    # HAL schema. Never guess a name from arbitrary regex syntax.
+    name = pattern.removeprefix("^").removesuffix("$")
+    name = name.replace(r"\d+", "1").replace(r"\.", ".")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or not re.fullmatch(pattern, name):
+        raise ValueError(f"Cannot instantiate HAL parameter pattern: {pattern}")
+    prefix = "Device.Services.VoiceService.1."
+    if name.startswith(prefix):
+        name = f"Device.Services.VoiceService.{index}." + name[len(prefix):]
+    return name
+
+
+def _baseline(value, type_id):
+    if "const" in value:
+        sample = value["const"]
+    elif value.get("enum"):
+        sample = value["enum"][0]
+    elif "default" in value:
+        sample = value["default"]
+    elif type_id == 0:
+        sample = False
+    elif type_id in (1, 2):
+        sample = max(0, value.get("minimum", 0))
+    else:
+        sample = ""
+    return int(sample) if type_id == 0 else sample
+
+
+def schema_inventory(schema, index=1):
+    """Return action -> name -> (type code, fixture value) for scalar leaves."""
+    inventory = {"excluded": set()}
+    for operation in ("get", "set"):
+        leaves = {}
+        for suffix in ("SupportedList", "OptionalList"):
+            key = operation + "Parameter" + suffix
+            if key not in schema["definitions"]:
+                raise ValueError(f"Missing schema action list: {key}")
+            for entry in _entries(schema, schema["definitions"][key]):
+                properties = entry.get("properties", {})
+                if not {"name", "type", "value"} <= properties.keys():
+                    continue  # subtree/object requests are not scalar leaves
+                type_name = _resolve(schema, properties["type"]).get("const")
+                if type_name not in TYPES:
+                    name = _name(properties, index)
+                    inventory["excluded"].add(name)
+                    warnings.warn(
+                        f"Excluded {name}: typed HAL adapter cannot represent {type_name}",
+                        UserWarning, stacklevel=2,
+                    )
+                    continue
+                type_id = TYPES[type_name][2]
+                name = _name(properties, index)
+                if not name.startswith(f"Device.Services.VoiceService.{index}."):
+                    continue  # e.g. VoiceHalInit is an initialization action
+                value = _baseline(_resolve(schema, properties["value"]), type_id)
+                if name in leaves and leaves[name][0] != type_id:
+                    raise ValueError(f"Conflicting schema types: {name}")
+                leaves[name] = (type_id, value)
+        inventory[operation] = leaves
+    if not inventory["get"]:
+        raise ValueError("TelcoVoice schema declares no scalar getter parameters")
+    return inventory
+
+
+def apply_dut_reports(profile, index=1):
+    """Explicitly reclassify a profile using live verdicts.
+
+    Schema expansion does not call this helper: supported and optional schema
+    entries must remain valid regardless of observed DUT support.
+    """
+    prefix = f"Device.Services.VoiceService.{index}."
+    for operation, variable in (("get", "TELCOVOICE_GET_SUPPORT_REPORT"),
+                                ("set", "TELCOVOICE_SET_SUPPORT_REPORT")):
+        path = os.environ.get(variable)
+        if not path:
+            continue
+        report = json.loads(Path(path).read_text())
+        if report.get("voice_service_index", index) != index:
+            raise ValueError(f"{variable}: report voice-service index does not match {index}")
+        verdicts = report["verdicts"]
+        apis = [(GET, "name")] if operation == "get" else [
+            (SET + suffix, "HalName") for suffix in ("Bool", "Int", "ULong", "String")]
+        unresolved = set()
+        for api, name_key in apis:
+            section = profile[api]
+            groups = {"valid": [], "invalid": []}
+            for category in groups:
+                for case in section[category]["cases"]:
+                    params = case["parameters"]
+                    name = params.get(name_key)
+                    if (not isinstance(name, str) or not name.startswith(prefix) or
+                            (operation == "get" and params.get("type") is None)):
+                        groups[category].append(case)
+                        continue
+                    verdict = verdicts.get(name, {}).get("support")
+                    target = {"supported": "valid", "not_supported": "invalid"}.get(verdict)
+                    if target is None:
+                        unresolved.add(name)
+                    groups[target or category].append(case)
+            for category, cases in groups.items():
+                if operation == "get" and category == "invalid":
+                    cases.sort(key=lambda case: case["parameters"].get("type") is not None)
+                section[category]["cases"] = [
+                    dict(case, Case_ID=number) for number, case in enumerate(cases, 1)]
+        if unresolved:
+            warnings.warn(f"{variable}: {len(unresolved)} parameters lack a conclusive DUT "
+                          "verdict; retaining schema classification", UserWarning)
+    return profile
+
+
+def apply_schema(profile, schema, index=1):
+    """Replace parameter inventories, preserving explicit API negative fixtures.
+
+    Names from the old inventory absent from an action's schema lists become
+    invalid for that action. Both supported and optional entries are valid
+    for their declared action; live DUT reports do not override membership.
+    Existing values remain fixtures, not evidence of support.
+    """
+    if schema is None:
+        if profile.get("schema_required"):
+            raise ValueError(
+                "TelcoVoice profile requires a HAL schema: set RAFT_CONFIG to "
+                "read the device manager hal_schema_path, or set "
+                "TELCOVOICE_HAL_SCHEMA to a host schema copy."
+            )
+        return deepcopy(profile)
+    profile = deepcopy(profile)
+    inventory = schema_inventory(schema, index)
+    prefix = f"Device.Services.VoiceService.{index}."
+
+    def full_name(name):
+        if not isinstance(name, str):
+            return name
+        original_prefix = "Device.Services.VoiceService.1."
+        if name.startswith(original_prefix):
+            return prefix + name[len(original_prefix):]
+        return name if name.startswith("Device.") else prefix + name
+
+    for category in ("valid", "invalid"):
+        for record in profile[SET][category]["cases"]:
+            params = record["parameters"]
+            params["pName"] = full_name(params["pName"])
+
+    def rebuild(api, name_key, value_key, declared, type_id=None):
+        section = profile[api]
+        old = {}
+        fixtures = []
+        for category in ("valid", "invalid"):
+            for record in section[category]["cases"]:
+                params = deepcopy(record["parameters"])
+                name = full_name(params[name_key])
+                if name in inventory["excluded"]:
+                    continue
+                # Preserve NULL/unknown/nonexistent getter fixtures in order.
+                if api == GET and params.get("type") is None:
+                    if category == "invalid":
+                        fixtures.append(params)
+                    continue
+                params[name_key] = name
+                old.setdefault(name, params)
+        groups = {"valid": [], "invalid": fixtures}
+        for name, (code, sample) in sorted(declared.items()):
+            if type_id is not None and code != type_id:
+                continue
+            previous = old.get(name, {})
+            value = previous.get(value_key, sample)
+            if api == GET and previous.get("type", code) != code:
+                value = sample
+            params = {name_key: name, value_key: value}
+            if api == GET:
+                params["type"] = code
+            groups["valid"].append(params)
+        for name, params in old.items():
+            if name not in declared:
+                groups["invalid"].append(params)
+        candidates = inventory["set" if api == GET else "get"]
+        for name, (code, sample) in sorted(candidates.items()):
+            if name in declared or name in old or (type_id is not None and code != type_id):
+                continue
+            params = {name_key: name, value_key: sample}
+            if api == GET:
+                params["type"] = code
+            groups["invalid"].append(params)
+        for category, rows in groups.items():
+            section[category]["cases"] = [
+                {"Case_ID": number, "parameters": params}
+                for number, params in enumerate(rows, 1)
+            ]
+
+    rebuild(GET, "name", "value", inventory["get"])
+    for suffix, value_key, type_id in dict.fromkeys(TYPES.values()):
+        declared = inventory["set"]
+        rebuild(SET + suffix, "HalName", value_key, declared, type_id)
+    return profile
 
 
 TOPOLOGY_FILE = "configs/HUB6_profile.yml"

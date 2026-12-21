@@ -1,6 +1,21 @@
+# If not stated otherwise in this file or this component's LICENSE file the
+# following copyright and licenses apply:
+#
 # Copyright 2026 RDK Management
-# Licensed under the Apache License, Version 2.0.
-# You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
 """TelcoVoice L1 API tests with API/category-local case identifiers.
 
 Fixed initialization inputs are declared at their test decorators. Parameter-
@@ -50,6 +65,7 @@ if __name__ == "__main__":
 from framework.core.configuration import configure, create_settings, get_settings
 from framework.core.core import load_profile, profile_parameters
 from configs import telcovoice_settings as compat
+from configs.telcovoice_settings import apply_schema, load_schema
 from framework.raft.execution import expand_aliases, field, parse_api_list, run
 from framework.reports.reporting import emit
 
@@ -121,15 +137,20 @@ def _resolve_inputs(value, index):
     return value
 
 
+SCHEMA = load_schema(OPTIONS, ROOT)
+SETTER_PREFIX = PREFIX if SCHEMA is not None else "Device.Services.VoiceService.1."
+
+
 def _load_inputs():
     profile = _resolve_inputs(load_profile(REGISTRATION.profile, {}), VS)
+    profile = apply_schema(profile, SCHEMA, VS)
     for api, section in profile.items():
         if api in API_COUNTS and api not in STATIC_APIS:
             name_key = "name" if api == GET else "HalName" if api in {
                 entry[0] for entry in TYPED.values()
             } else None
             if name_key:
-                prefix = PREFIX if api == GET else "Device.Services.VoiceService.1."
+                prefix = PREFIX if api == GET else SETTER_PREFIX
                 for category in ("valid", "invalid"):
                     for record in section[category]["cases"]:
                         name = record["parameters"][name_key]
@@ -172,7 +193,7 @@ def _inventory(profile=None, *, setters=False, category="valid"):
         for case in records:
             parameters = case["parameters"]
             name, value = parameters[name_key], parameters[key]
-            prefix = "Device.Services.VoiceService.1." if setters else PREFIX
+            prefix = SETTER_PREFIX if setters else PREFIX
             if not isinstance(name, str) or not name.startswith(prefix):
                 raise ValueError(f"Invalid HAL parameter name: {name!r}")
             row_kind = kind
@@ -209,13 +230,13 @@ _writable_rows = _inventory(setters=True)
 # but every write to them is expected to be rejected (-1) without state change.
 _rejected_rows = _inventory(setters=True, category="invalid")
 DUT_REJECTED_SETTERS = frozenset(
-    "Device.Services.VoiceService.1." + row["name"] for row in _rejected_rows
+    SETTER_PREFIX + row["name"] for row in _rejected_rows
 )
 CONFIRMED_WRITABLE_PARAMETERS = frozenset(
-    "Device.Services.VoiceService.1." + row["name"]
+    SETTER_PREFIX + row["name"]
     for row in _writable_rows + _rejected_rows
 )
-if DUT_REJECTED_SETTERS & {"Device.Services.VoiceService.1." + r["name"] for r in _writable_rows}:
+if DUT_REJECTED_SETTERS & {SETTER_PREFIX + r["name"] for r in _writable_rows}:
     raise ValueError("A setter name is listed in both the valid and invalid typed groups")
 _seed_names = ("Alias", "X_RDK_DisableLoopCurrentUntilRegistered", "X_RDK_BoundIfName")
 _writable_by_name = {row["name"]: row for row in _writable_rows}
@@ -236,7 +257,7 @@ if not {PREFIX + row["name"] for row in SETTER_INVENTORY} <= CONFIRMED_WRITABLE_
     raise ValueError("Setter inventory contains an unconfirmed writable target")
 if not {row["name"] for row in SETTER_INVENTORY} <= {row["name"] for row in INVENTORY}:
     raise ValueError("Setter targets require independent getter records")
-for _category in ("valid", "invalid"):
+for _category in (() if SCHEMA is not None else ("valid", "invalid")):
     if any(record["parameters"]["pName"] not in CONFIRMED_WRITABLE_PARAMETERS
            for record in _local_records(PROFILE, SET, _category)):
         raise ValueError("Generic setter contains an unconfirmed writable target")
@@ -275,10 +296,12 @@ class Case:
 
 
 PROFILE_NAME = str(REGISTRATION.profile)
+INPUT_SOURCE = (f"HAL schema + API fixtures in {PROFILE_NAME}"
+                if SCHEMA is not None else f"JSON profile {PROFILE_NAME}")
 SOURCE_LABELS = {
-    "dynamic": f"dynamic | inputs taken from the JSON profile {PROFILE_NAME}",
+    "dynamic": f"dynamic | inputs taken from the {INPUT_SOURCE}",
     "static": "static | inputs hard-coded in the test script",
-    "mixed": (f"mixed | target name/observed value from {PROFILE_NAME}, "
+    "mixed": (f"mixed | target name/fixture value from {INPUT_SOURCE}, "
               "candidate value hard-coded in the test script"),
 }
 
@@ -316,10 +339,17 @@ def _build_cases():
         for record in _local_records(PROFILE, SET, category):
             case_id = record["Case_ID"]
             label, kind = generic_labels[category][case_id]
-            rejected = (category == "valid"
-                        and record["parameters"]["pName"] in DUT_REJECTED_SETTERS)
-            add(SET, label, dict(record["parameters"]), category=category,
-                case_id=case_id,
+            target = record["parameters"]["pName"]
+            rejected = (category == "valid" and (
+                target in DUT_REJECTED_SETTERS or (
+                    SCHEMA is not None and target not in {
+                        PREFIX + row["name"] for row in _writable_rows
+                    }
+                )
+            ))
+            add(SET, label, dict(record["parameters"]),
+                category="invalid" if rejected else category,
+                case_id=None if SCHEMA is not None else case_id,
                 expected=-1 if category == "invalid" or rejected else None,
                 kind="rejected-write" if rejected else "write",
                 dm_type=kind, source="dynamic")
@@ -342,6 +372,17 @@ def _build_cases():
         next_generic_id += 1
 
     # Numeric candidates retain ordered deduplication and symbolic duplicates.
+    if SCHEMA is not None:
+        for row in _writable_rows:
+            if row["name"] not in _getter_names:
+                api, key, _ = TYPED[row["type"]]
+                value = (row["observed"] if row["type"] == "string"
+                         else int(row["observed"] == "true") if row["type"] == "bool"
+                         else int(row["observed"]))
+                add(api, f"{row['name']}-write-only",
+                    {"HalName": PREFIX + row["name"], key: value},
+                    kind="write", dm_type=row["type"], source="dynamic",
+                    reason="Schema setter has no getter; cannot snapshot and restore")
     for row in SETTER_INVENTORY:
         kind, name = row["type"], PREFIX + row["name"]
         api, key, _ = TYPED[kind]
@@ -717,6 +758,8 @@ def _restore_parameter(raft_env, case, parameters):
     name = parameters.get("HalName", parameters.get("pName"))
     known = {PREFIX + row["name"] for row in INVENTORY}
     if name not in known:
+        if SCHEMA is not None:
+            pytest.skip(f"Schema write to {name} has no getter for safe snapshot/restore")
         emit("RESTORE", f"none: {name} has no getter record in {PROFILE_NAME}; "
              "the write cannot be snapshotted or restored", "warning")
         yield
@@ -941,11 +984,65 @@ def test_10_telcovoice_get_single_parameter(raft_env, case):
         _text(response, "value")
 
 
+def _require_call_log_session(raft_env, case, expected):
+    """Gate positive reads on observable session data, not schema membership.
+
+    Empty successful enumeration is an unmet fixture prerequisite, not proof
+    of an unsupported getter. Failed/malformed enumeration remains a failure.
+    Once any session data is visible, the original getter must still succeed.
+    """
+    if case.category != "valid" or expected != 0:
+        return
+    name = case.parameters.get("ParamName", case.parameters.get("param_name"))
+    match = re.fullmatch(
+        r"(Device\.Services\.VoiceService\.\d+\.CallLog\.\d+\.Session\.\d+\.).+",
+        name or "",
+    )
+    assert match, "Positive call-log fixture requires an exact session parameter path"
+    session = match.group(1)
+    emit("PREREQUISITE", f"Checking observable call-log session data: {session}")
+    result = run(
+        COMPONENT, raft_env, compat.GENERIC_GET,
+        parameters_json=json.dumps({"params": [{"name": session}]}),
+        timeout_seconds=150,
+    )
+    _check(result, 0)
+    document = compat._envelope(result["output"])
+    assert document is not None, "Call-log prerequisite reply has no JSON envelope"
+    assert document.get("action") == "getParametersResponse", (
+        "Call-log prerequisite reply has an unexpected action")
+    reason = compat._reply_error(document, compat.GENERIC_GET)
+    assert reason is None, f"Call-log prerequisite query failed: {reason}"
+    status = compat._result_status(document)
+    assert status is None or status in compat.SUCCESS_STATUS, (
+        "Call-log prerequisite query returned an unsuccessful vendor status")
+    entries = document.get("params")
+    assert isinstance(entries, list), "Call-log prerequisite reply has no params array"
+    assert all(
+        isinstance(entry, dict)
+        and isinstance(entry.get("name"), str)
+        and entry["name"].startswith(session)
+        and "value" in entry
+        for entry in entries
+    ), "Call-log prerequisite reply contains malformed or out-of-session entries"
+    if not entries:
+        reason = (
+            f"Call-log prerequisite not established: {session} returned params=[]. "
+            "Provision call/session data using the vendor-documented setup and "
+            "verify session enumeration. Empty enumeration does not prove absence "
+            "or lack of getter support; the positive getter was not exercised."
+        )
+        emit("PREREQUISITE", reason, "warning")
+        pytest.skip(reason)
+    emit("PREREQUISITE", "Session data is observable; checking the original getter")
+
+
 @pytest.mark.feature(name="call_log")
 @pytest.mark.parametrize("case", tuple(_params("TelcoVoiceMgrHal_GetCallLogData")))
 def test_11_telcovoice_get_call_log_data(raft_env, case):
-    """Check NULL-service rejection; live-handle cases need a DML fixture."""
+    """Require observable session data for positive reads; check NULL rejection."""
     expected = _expected(case)
+    _require_call_log_session(raft_env, case, expected)
     result = run(
         COMPONENT, raft_env, "TelcoVoiceMgrHal_GetCallLogData",
         **_request_kwargs("TelcoVoiceMgrHal_GetCallLogData", case.parameters),
@@ -956,8 +1053,9 @@ def test_11_telcovoice_get_call_log_data(raft_env, case):
 @pytest.mark.feature(name="call_log")
 @pytest.mark.parametrize("case", tuple(_params("TelcoVoiceHal_GetCallLogStats")))
 def test_12_telcovoice_get_call_log_stats(raft_env, case):
-    """Check invalid names and NULL statistics output; output decoding is gated."""
+    """Require session data for positive statistics reads; retain negative cases."""
     expected = _expected(case)
+    _require_call_log_session(raft_env, case, expected)
     result = run(
         COMPONENT, raft_env, "TelcoVoiceHal_GetCallLogStats",
         **_request_kwargs(
@@ -1222,10 +1320,18 @@ def _cli_get_parameters(env, names, timeout):
     """getParameters for names -> (output, rc, {returned name: entry} or None)."""
     payload = json.dumps({"params": [{"name": n} for n in names]}, separators=(",", ":"))
     output, rc, doc = _cli_exchange(env, "getParameters", payload, timeout)
-    if doc is None or not isinstance(doc.get("params"), list):
+    result = (doc or {}).get("Result", (doc or {}).get("result"))
+    status = result.get("Status", result.get("status")) if isinstance(result, dict) else None
+    if (rc != 0 or doc is None or
+            (status is not None and str(status).lower() not in _SUCCESS_STATUS) or
+            str(doc.get("action", doc.get("Action", ""))).lower() != "getparametersresponse" or
+            any(key in doc for key in ("error", "Error", "fault", "Fault")) or
+            not isinstance(doc.get("params"), list)):
         return output, rc, None
     returned = {e["name"]: e for e in doc["params"]
-                if isinstance(e, dict) and isinstance(e.get("name"), str)}
+                if isinstance(e, dict) and isinstance(e.get("name"), str)
+                and "value" in e
+                and not any(key in e for key in ("error", "Error", "fault", "Fault"))}
     return output, rc, returned
 
 
@@ -1247,25 +1353,57 @@ def _cli_json_value(kind, label, value):
 def _cli_classify_write(output, rc, doc):
     """Return (support, detail) for one setParameters exchange."""
     text = (output or "").strip()
+    if rc != 0:
+        return "hal_error", f"exchange failed (rc={rc}): {text[:200]}"
+    if re.search(r"\b(?:not[\s_-]*supported|unsupported)\b", text, re.IGNORECASE):
+        return "not_supported", text[:300]
     if doc is not None:
         result = doc.get("Result", doc.get("result"))
         status = result.get("Status", result.get("status")) if isinstance(result, dict) else None
         if isinstance(status, str):
             if status.lower() in _SUCCESS_STATUS:
                 return "supported", f"Result.Status={status}"
-            return "not_supported", f"VL reported result status {status!r}"
+            return "hal_error", f"VL reported result status {status!r}"
         for key in ("error", "Error", "fault", "Fault"):
             if key in doc:
-                return "not_supported", f"VL reply carries {key}: {doc[key]!r}"[:300]
+                return "hal_error", f"VL reply carries {key}: {doc[key]!r}"[:300]
         action = doc.get("action", doc.get("Action"))
-        if isinstance(action, str) and action.lower().endswith("response") and rc == 0:
+        if isinstance(action, str) and action.lower() == "setparametersresponse" and rc == 0:
             return "supported", f"action={action}"
     if re.search(r"^status: 0\s*$", text, re.MULTILINE) and rc == 0:
         return "supported", "status: 0"
     if re.search(r"^status: -1\s*$", text, re.MULTILINE) or re.search(r"^error:", text, re.MULTILINE):
         error = re.search(r"^error: ?(.*)$", text, re.MULTILINE)
-        return "not_supported", (error.group(1) if error else text)[:300]
+        return "hal_error", (error.group(1) if error else text)[:300]
     return "hal_error", f"no decodable setParameters reply (rc={rc}): {text[:200]}"
+
+
+@pytest.mark.parametrize("output,rc,doc,expected", [
+    ('{"Result":{"Status":"Success"}}', 0, {"Result": {"Status": "Success"}}, "supported"),
+    ('{"error":"Not Supported"}', 0, {"error": "Not Supported"}, "not_supported"),
+    ('{"error":"initialization failed"}', 0, {"error": "initialization failed"}, "hal_error"),
+    ('{"Result":{"Status":"Failure"}}', 0, {"Result": {"Status": "Failure"}}, "hal_error"),
+    ("unsupported", 1, None, "hal_error"),
+    ("timeout", 1, None, "hal_error"),
+])
+def test_live_write_verdict_requires_conclusive_reply(output, rc, doc, expected):
+    assert _cli_classify_write(output, rc, doc)[0] == expected
+
+
+@pytest.mark.parametrize("rc,doc,expected", [
+    (0, {"action": "getParametersResponse", "params": [{"name": "A", "value": False}]}, {"A"}),
+    (1, {"action": "getParametersResponse", "params": [{"name": "A", "value": 1}]}, None),
+    (0, {"action": "otherResponse", "params": []}, None),
+    (0, {"action": "getParametersResponse", "Result": {"Status": "Failure"}, "params": []}, None),
+    (0, {"action": "getParametersResponse", "params": [{"name": "A"}]}, set()),
+    (0, {"action": "getParametersResponse", "params": [{"name": "A", "value": 1,
+                                                       "error": "vendor failure"}]}, set()),
+])
+def test_live_getter_requires_successful_value(monkeypatch, rc, doc, expected):
+    monkeypatch.setattr(sys.modules[__name__], "_cli_exchange",
+                        lambda *args: (json.dumps(doc), rc, doc))
+    _, _, returned = _cli_get_parameters(None, ["A"], 60)
+    assert (None if returned is None else set(returned)) == expected
 
 
 def _cli_prepare(args, subdir):
@@ -1318,9 +1456,9 @@ def cli_param(args):
 
 
 def cli_probe_getters(args):
-    """Live probe: which getter names does the DUT return?  A name present in the
-    getParametersResponse is SUPPORTED, a dropped name NOT_SUPPORTED; a batch
-    answered with an error is re-asked one name at a time (HAL_ERROR)."""
+    """Probe getter candidates, including supported and optional schema leaves.
+    Returned values prove support; explicit unsupported replies prove rejection.
+    Missing names and other failures are unresolved, retried individually."""
     import shlex
     import time
     env, stamp, out_dir = _cli_prepare(args, "dut_param_support")
@@ -1341,7 +1479,14 @@ def cli_probe_getters(args):
                 schema_names = sorted(found) or None
         (out_dir / "schema.txt").write_text(schema_text)
 
-    names = [PREFIX + row["name"] for row in INVENTORY]
+    names = sorted({
+        case["parameters"]["name"]
+        for category in ("valid", "invalid")
+        for case in PROFILE[GET][category]["cases"]
+        if isinstance(case["parameters"].get("name"), str)
+        and case["parameters"]["name"].startswith(PREFIX)
+        and type(case["parameters"].get("type")) is int
+    })
     if args.names_file:
         for parts in _cli_names_file(args.names_file):
             if parts[0] not in names:
@@ -1351,8 +1496,8 @@ def cli_probe_getters(args):
     def classify(chunk, returned):
         return {name: ({"support": "supported", "type": returned[name].get("type"),
                         "value": returned[name].get("value")} if name in returned else
-                       {"support": "not_supported",
-                        "detail": "name absent from DUT getParametersResponse"})
+                       {"support": "hal_error",
+                        "detail": "omission alone does not prove unsupported"})
                 for name in chunk}
 
     verdicts, raw, started = {}, [], time.time()
@@ -1360,7 +1505,7 @@ def cli_probe_getters(args):
         chunk = names[i:i + args.batch]
         output, rc, returned = _cli_get_parameters(env, chunk, args.timeout)
         raw.append({"names": chunk, "rc": rc, "output": output})
-        if returned is not None:
+        if returned is not None and all(name in returned for name in chunk):
             verdicts.update(classify(chunk, returned))
             _cli_log(f"  [{i + len(chunk)}/{len(names)}] ok")
             continue
@@ -1371,7 +1516,9 @@ def cli_probe_getters(args):
             if returned is not None:
                 verdicts.update(classify([name], returned))
             else:
-                verdicts[name] = {"support": "hal_error",
+                explicit = rc == 0 and re.search(
+                    r"\b(?:not[\s_-]*supported|unsupported)\b", output, re.IGNORECASE)
+                verdicts[name] = {"support": "not_supported" if explicit else "hal_error",
                                   "detail": f"no decodable getParametersResponse (rc={rc}): "
                                             f"{output.strip()[:200]}"}
     _cli_log(f"Probe finished in {time.time() - started:.0f}s")
@@ -1383,8 +1530,8 @@ def cli_probe_getters(args):
           f"DUT config: `{env.config}`  ", f"Voice service index: {VS}  ",
           f"Names probed: {len(names)}", "", "| Verdict | Count |", "|---|---|",
           f"| Supported (DUT returned a value) | {len(groups['supported'])} |",
-          f"| Not supported (DUT dropped the name from its reply) | {len(groups['not_supported'])} |",
-          f"| HAL error (DUT knows the name but the vendor getter failed) | {len(groups['hal_error'])} |", ""]
+          f"| Not supported (explicit DUT rejection) | {len(groups['not_supported'])} |",
+          f"| Unresolved (missing value, transport or HAL error) | {len(groups['hal_error'])} |", ""]
     if schema_names is not None:
         md += [f"DUT schema file declares {len(schema_names)} VoiceService paths (see schema.txt).", ""]
     for key, title in (("not_supported", "Not supported by DUT"), ("hal_error", "HAL/vendor error"),
@@ -1406,7 +1553,7 @@ def cli_probe_getters(args):
                "verdicts": verdicts, "raw_exchanges": raw, "schema_names": schema_names},
               open(out_dir / "report.json", "w"), indent=1)
     print("\n" + "\n".join(md[:12]) + f"\n\nFull report: {out_dir / 'report.md'}")
-    print(f"Apply to the profile: {sys.argv[0]} reclassify-getters --report {out_dir / 'report.json'}")
+    print("DUT support report is diagnostic; schema supported/optional entries remain valid.")
     return 0
 
 
@@ -1417,6 +1564,9 @@ def cli_probe_setters(args):
     NOT_SUPPORTED, undecodable -> HAL_ERROR), read back (original rewritten if
     the DUT normalised it).  Writes need --allow-dut-state-changes."""
     import time
+    if args.allow_dut_state_changes and not (
+            OPTIONS.get("hardware_approved", False) and OPTIONS.get("writes_approved", False)):
+        raise SystemExit("Setter probes require hardware_approved and writes_approved")
     env, stamp, out_dir = _cli_prepare(args, "dut_setter_support")
     names = {}
     for group in ("valid", "invalid"):
@@ -1424,7 +1574,7 @@ def cli_probe_setters(args):
             api = TYPED[row["type"]][0]
             if args.api and api != SET + args.api:
                 continue
-            names.setdefault("Device.Services.VoiceService.1." + row["name"],
+            names.setdefault(SETTER_PREFIX + row["name"],
                              {"kind": row["type"], "api": api, "profile_group": group})
     if args.names_file:
         for parts in _cli_names_file(args.names_file):
@@ -1475,10 +1625,15 @@ def cli_probe_setters(args):
         after = (returned or {}).get(name)
         if after is None:
             verdict["readback"] = "name missing after the write"
+            raise RuntimeError(f"Cannot verify state after setter probe: {name}; stop probing")
         elif str(after.get("value")) != str(current):
             verdict["readback"] = f"value changed {current!r} -> {after.get('value')!r}; original rewritten"
             output, rc, doc = _cli_set_parameter(env, name, label, value, args.timeout)
             raw.append({"step": "restore", "name": name, "rc": rc, "output": output})
+            _, restore_rc, restored = _cli_get_parameters(env, [name], args.timeout)
+            if (restore_rc != 0 or name not in (restored or {}) or
+                    str(restored[name].get("value")) != str(current)):
+                raise RuntimeError(f"Setter probe restoration failed: {name}; stop probing")
         else:
             verdict["readback"] = "unchanged"
         verdicts[name] = verdict
@@ -1492,7 +1647,7 @@ def cli_probe_setters(args):
           f"DUT config: `{env.config}`  ", f"Names probed: {len(names)}", "",
           "| Verdict | Count |", "|---|---|",
           f"| Supported (same-value setParameters accepted) | {len(groups['supported'])} |",
-          f"| Not supported (DUT rejected the write) | {len(groups['not_supported'])} |",
+          f"| Not supported (explicit unsupported reply) | {len(groups['not_supported'])} |",
           f"| HAL error (undecodable reply / value not re-encodable) | {len(groups['hal_error'])} |",
           f"| Not readable (getter dropped the name; write not attempted) | {len(groups['not_readable'])} |",
           f"| Readable only (read-only run) | {len(groups['readable'])} |", ""]
@@ -1520,11 +1675,12 @@ def cli_probe_setters(args):
             md.append("")
     (out_dir / "report.md").write_text("\n".join(md))
     json.dump({"timestamp": stamp, "config": str(env.config), "mode": mode,
+               "voice_service_index": VS,
                "verdicts": verdicts, "raw_exchanges": raw},
               open(out_dir / "report.json", "w"), indent=1)
     print("\n" + "\n".join(md[:13]) + f"\n\nFull report: {out_dir / 'report.md'}")
     if args.allow_dut_state_changes:
-        print(f"Apply to the profile: {sys.argv[0]} reclassify-setters --report {out_dir / 'report.json'}")
+        print("DUT support report is diagnostic; schema supported/optional entries remain valid.")
     return 0
 
 
