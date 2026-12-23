@@ -793,22 +793,28 @@ def _restore_parameter(raft_env, case, parameters):
         return
 
     if case.kind == "rejected-write":
-        # The DUT rejected this setter in the live probe: no approval is
-        # needed because no state change is expected, and a restore write
-        # would be rejected too. Prove that by readback instead.
+        # No mutation is expected, but a changed value still needs recovery.
         original = _read(raft_env, name, case.dm_type)
-        emit("RESTORE", f"readback-only: {name}={original!r}; the DUT is expected to "
-             "reject the write, leaving the value unchanged")
+        restore_api, restore_key, _ = TYPED[case.dm_type]
+        restore = {"HalName": name, restore_key: _restore_value(original, case.dm_type)}
+        if not _json_safe(restore) or len(json.dumps(restore).encode("utf-8")) > 3000:
+            pytest.skip("Snapshot cannot be restored faithfully through the deployed adapter")
+        emit("RESTORE", f"armed if changed: {name}={original!r}; the DUT is expected "
+             "to reject the write, leaving the value unchanged")
         try:
             yield
         finally:
             try:
-                assert _read(raft_env, name, case.dm_type) == original, (
-                    f"{case.identity}: rejected write changed {name}")
+                changed = _read(raft_env, name, case.dm_type) != original
+                if changed:
+                    _check(_invoke(raft_env, restore_api, restore), 0)
+                    assert _read(raft_env, name, case.dm_type) == original, (
+                        f"{case.identity}: rejected-write restoration readback mismatch for {name}")
             except BaseException:
                 from framework.raft.execution import _mark_unrecovered
                 _mark_unrecovered(f"{case.identity}: rejected-write cleanup could not verify {name}")
                 raise
+            assert not changed, f"{case.identity}: rejected write changed {name}; snapshot restored"
             emit("RESTORE", f"done: {name} still {original!r} after the rejected write")
         return
 
@@ -1528,6 +1534,28 @@ def test_normal_import_still_requires_schema(monkeypatch):
         runpy.run_path(str(Path(__file__)))
 
 
+def test_schema_inventory_excludes_unsigned_long():
+    def leaf(name, wire_type, value):
+        return {"properties": {
+            "name": {"const": PREFIX + name},
+            "type": {"const": wire_type},
+            "value": {"const": value},
+        }}
+
+    definitions = {}
+    for operation in ("get", "set"):
+        definitions[operation + "ParameterSupportedList"] = {"anyOf": [
+            leaf("Counter32", "unsignedInt", 1),
+            leaf("Counter64", "unsignedLong", 4294967296),
+        ]}
+        definitions[operation + "ParameterOptionalList"] = {"anyOf": []}
+    with pytest.warns(UserWarning, match="cannot represent unsignedLong"):
+        inventory = compat.schema_inventory({"definitions": definitions}, VS)
+    assert inventory["excluded"] == {PREFIX + "Counter64"}
+    for operation in ("get", "set"):
+        assert inventory[operation] == {PREFIX + "Counter32": (2, 1)}
+
+
 def test_positive_setter_inventory_excludes_rejected_names():
     source = Path(__file__).read_text()
     construction = source[
@@ -1742,6 +1770,10 @@ def test_live_getter_requires_successful_value(monkeypatch, rc, doc, expected):
     ("none", "read"),
     ("none", "mismatch"),
     ("write", "mismatch"),
+    ("rejected", None),
+    ("rejected", "read"),
+    ("rejected", "mismatch"),
+    ("rejected", "missing"),
 ])
 def test_setter_probe_always_restores_snapshot(
         monkeypatch, tmp_path, probe_failure, cleanup_failure):
@@ -1766,12 +1798,14 @@ def test_setter_probe_always_restores_snapshot(
             state[0] = "normalized"
             if probe_failure == "write":
                 raise RuntimeError("probe write failed")
-            if probe_failure == "none":
+            if probe_failure in ("none", "rejected"):
                 state[0] = value
         else:
             if cleanup_failure == "write":
                 raise RuntimeError("cleanup write failed")
             state[0] = "changed" if cleanup_failure == "mismatch" else value
+        if probe_failure == "rejected":
+            return "vendor rejected", 1, {"Result": {"Status": "Failure"}}
         return "status: 0", 0, None
 
     def read(env, names, timeout):
@@ -1784,6 +1818,8 @@ def test_setter_probe_always_restores_snapshot(
             verified.append(True)
             if cleanup_failure == "read":
                 raise RuntimeError("cleanup read failed")
+            if cleanup_failure == "missing":
+                return "", 1, None
         return "", 0, {name: {"type": "string", "value": state[0]}}
 
     monkeypatch.setattr(module, "_cli_set_parameter", write)
@@ -1800,6 +1836,8 @@ def test_setter_probe_always_restores_snapshot(
     assert bool(execution.unrecovered_reason()) is bool(cleanup_failure)
     if not cleanup_failure:
         assert state[0] == "original"
+        if probe_failure not in ("write", "read", "missing"):
+            assert (tmp_path / "report.json").exists()
 
 
 def _cli_prepare(args, subdir):
@@ -2042,7 +2080,7 @@ def cli_probe_setters(args):
                 output, restore_rc, restored = _cli_get_parameters(env, [name], args.timeout)
                 raw.append({"step": "restore-readback", "name": name,
                             "rc": restore_rc, "output": output})
-                if (rc != 0 or restore_rc != 0 or name not in (restored or {}) or
+                if (restore_rc != 0 or name not in (restored or {}) or
                         str(restored[name].get("value")) != str(current)):
                     raise RuntimeError(f"Setter probe restoration failed: {name}; stop probing")
             except BaseException:
@@ -2356,6 +2394,51 @@ def test_parameter_cleanup_marks_unrecovered(monkeypatch, rejected, failure_mode
     assert bool(execution.unrecovered_reason()) is failed
     if failed:
         assert name in execution.unrecovered_reason()
+
+
+@pytest.mark.parametrize("cleanup_failure", [None, "write", "readback"])
+def test_rejected_write_recovers_unexpected_mutation(monkeypatch, cleanup_failure):
+    from types import SimpleNamespace
+    from framework.raft import execution
+
+    module = sys.modules[__name__]
+    monkeypatch.setattr(execution, "_UNRECOVERED", [])
+    monkeypatch.setattr(module, "INVENTORY", ({"name": "Alias"},))
+    case = SimpleNamespace(kind="rejected-write", dm_type="string", identity="rejected")
+    name = PREFIX + "Alias"
+    state, writes = ["live snapshot"], []
+
+    def restore(env, api, payload):
+        writes.append((api, payload))
+        if cleanup_failure == "write":
+            raise RuntimeError("restore failed")
+        if cleanup_failure != "readback":
+            state[0] = payload["sValue"]
+        return {"returncode": 0, "output": "status: 0\n"}
+
+    monkeypatch.setattr(module, "_read", lambda *_: state[0])
+    monkeypatch.setattr(module, "_invoke", restore)
+    error = RuntimeError if cleanup_failure == "write" else AssertionError
+    with pytest.raises(error):
+        with _restore_parameter(None, case, {"HalName": name}):
+            state[0] = "unexpected fixture value"
+            raise AssertionError("rejected write unexpectedly succeeded")
+    assert writes == [(SET + "String", {"HalName": name, "sValue": "live snapshot"})]
+    assert bool(execution.unrecovered_reason()) is bool(cleanup_failure)
+    if cleanup_failure is None:
+        assert state[0] == "live snapshot"
+
+
+def test_rejected_write_requires_restorable_snapshot(monkeypatch):
+    from types import SimpleNamespace
+
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "INVENTORY", ({"name": "Alias"},))
+    monkeypatch.setattr(module, "_read", lambda *_: "x" * 3001)
+    case = SimpleNamespace(kind="rejected-write", dm_type="string", identity="rejected")
+    with pytest.raises(pytest.skip.Exception, match="Snapshot cannot be restored"):
+        with _restore_parameter(None, case, {"HalName": PREFIX + "Alias"}):
+            pytest.fail("Entered mutation scope with an unrestorable snapshot")
 
 
 def test_link_up_snapshot_failure_never_writes(monkeypatch):

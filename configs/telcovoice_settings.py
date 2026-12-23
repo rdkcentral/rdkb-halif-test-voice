@@ -1067,7 +1067,7 @@ TYPES = {
     "integer": ("Int", "iValue", 1),
     "long": ("Int", "iValue", 1),
     "unsignedInt": ("ULong", "uValue", 2),
-    "unsignedLong": ("ULong", "uValue", 2),
+    # Exclude unsignedLong: the typed setter adapter emits only unsignedInt.
     "string": ("String", "sValue", 3),
 }
 
