@@ -765,11 +765,21 @@ def _read(raft_env, name, dm_type):
     _check(result, 0)
     assert _text(result["output"], "name") == name, result
     assert field(result["output"], "type") == TYPED[dm_type][2], result
+    if dm_type == "string":
+        document = compat._envelope(result.get("raw_output") or "")
+        if document is not None:
+            params = document.get("params", document.get("Params"))
+            if isinstance(params, list) and len(params) == 1 and isinstance(params[0], dict):
+                value = params[0].get("value", params[0].get("Value"))
+                if isinstance(value, str):
+                    return value
     return _text(result["output"], "value")
 
 
 def _restore_value(value, dm_type):
     if dm_type == "string":
+        if len(value.encode("utf-8")) >= 2048:
+            pytest.skip("Snapshot exceeds the dispatcher's string restoration limit")
         return value
     if dm_type == "bool":
         assert value.lower() in ("true", "false", "0", "1"), "Invalid boolean snapshot"
@@ -2429,6 +2439,64 @@ def test_rejected_write_recovers_unexpected_mutation(monkeypatch, cleanup_failur
         assert state[0] == "live snapshot"
 
 
+@pytest.mark.parametrize("capitalized", [False, True, None])
+def test_string_snapshot_uses_preserved_envelope(monkeypatch, capitalized):
+    name = PREFIX + "Alias"
+    value = "first\nsecond" if capitalized is not None else "plain"
+    result = {
+        "returncode": 0,
+        "output": f"status: 0\nname: {name}\ntype: 3\nvalue: {value}\n",
+    }
+    if capitalized is not None:
+        params_key, value_key = ("Params", "Value") if capitalized else ("params", "value")
+        result["raw_output"] = json.dumps({params_key: [{"name": name, value_key: value}]})
+    monkeypatch.setattr(sys.modules[__name__], "_invoke", lambda *_: result)
+    assert _read(None, name, "string") == value
+
+
+@pytest.mark.parametrize("value,allowed", [
+    ("x" * 2047, True),
+    ("x" * 2048, False),
+    ("é" * 1024, False),
+])
+def test_string_snapshot_dispatcher_byte_limit(value, allowed):
+    if allowed:
+        assert _restore_value(value, "string") == value
+    else:
+        with pytest.raises(pytest.skip.Exception, match="Snapshot exceeds"):
+            _restore_value(value, "string")
+
+
+@pytest.mark.parametrize("mode", ["write", "rejected-write", "link"])
+@pytest.mark.parametrize("value", ["first\nsecond", "x" * 2048, "é" * 1024])
+def test_unsafe_string_snapshot_prevents_mutation(monkeypatch, mode, value):
+    from types import SimpleNamespace
+
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "INVENTORY", ({"name": "Alias"},))
+    monkeypatch.setattr(module, "_approved", lambda: {PREFIX + "Alias"})
+    calls = []
+
+    def invoke(env, api, parameters):
+        calls.append(api)
+        assert api == GET, "Attempted write with an unrestorable snapshot"
+        name = parameters["name"]
+        return {
+            "returncode": 0,
+            "output": f"status: 0\nname: {name}\ntype: 3\nvalue: {value}\n",
+            "raw_output": json.dumps({"params": [{"name": name, "value": value}]}),
+        }
+
+    monkeypatch.setattr(module, "_invoke", invoke)
+    case = SimpleNamespace(kind=mode, dm_type="string", identity="unsafe-snapshot")
+    context = (_restore_link_state(None) if mode == "link" else
+               _restore_parameter(None, case, {"HalName": PREFIX + "Alias"}))
+    with pytest.raises(pytest.skip.Exception, match="(?i)snapshot"):
+        with context:
+            pytest.fail("Entered mutation scope with an unrestorable snapshot")
+    assert calls and all(api == GET for api in calls)
+
+
 def test_rejected_write_requires_restorable_snapshot(monkeypatch):
     from types import SimpleNamespace
 
@@ -2436,7 +2504,7 @@ def test_rejected_write_requires_restorable_snapshot(monkeypatch):
     monkeypatch.setattr(module, "INVENTORY", ({"name": "Alias"},))
     monkeypatch.setattr(module, "_read", lambda *_: "x" * 3001)
     case = SimpleNamespace(kind="rejected-write", dm_type="string", identity="rejected")
-    with pytest.raises(pytest.skip.Exception, match="Snapshot cannot be restored"):
+    with pytest.raises(pytest.skip.Exception, match="Snapshot exceeds"):
         with _restore_parameter(None, case, {"HalName": PREFIX + "Alias"}):
             pytest.fail("Entered mutation scope with an unrestorable snapshot")
 
