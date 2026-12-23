@@ -305,7 +305,7 @@ static int call_initData(json_object *args, char *out, size_t cap)
         !json_object_object_get_ex(args, "status", &value) ||
         !json_object_is_type(value, json_type_boolean)) return invalid(out, cap);
     status = json_object_get_boolean(value);
-    if (!initialize()) return failure("initialization", out, cap);
+    if (!connect_client()) return failure("initialization", out, cap);
     result = write_hal_init(status, 0);
     if (result == EXCHANGE_REJECTED)
         return message(out, cap, VL_HAL_ERROR,
