@@ -15,7 +15,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 """TelcoVoice registration, DUT profile policy, and deployed-VL compatibility.
 
 The shared controller discovers ``create_component`` from this settings module.
@@ -45,11 +44,9 @@ serve faithfully:
   the ``Device.Services.VoiceService.`` subtree, exactly as the production
   manager implements it.
   Further legacy names served by the generic operations:
-  ``TelcoVoiceMgrHal_InitData`` with ``{"bStatus": 1}`` becomes ``init``
-  (the dispatcher's ``init`` performs the same ``Devices.Services.VoiceHalInit``
-  write) and with ``{"bStatus": 0}`` becomes ``initData`` +
-  ``{"status": false}`` when the deployed VL lists that operation (older
-  flashed VLs without it report the request as unsupported),
+  ``TelcoVoiceMgrHal_InitData`` becomes ``initData`` with an explicit Boolean
+  ``status`` write when the deployed VL lists that operation (older flashed
+  VLs without it report either state as unsupported),
   ``TelcoVoiceMgrHal_GetInitData`` (void) becomes the same
   subtree read as ``GetVoiceServices``, ``TelcoVoiceHal_GetLineStats`` /
   ``TelcoVoiceHal_GetCallLogStats`` with ``{"param_name": X}`` become a
@@ -113,10 +110,7 @@ LEGACY_GET_VOICE_SERVICES = "TelcoVoiceMgrHal_GetVoiceServices"
 VOICE_SERVICES_QUERY = "Device.Services.VoiceService."
 # TR-104 v2 name of the same whole-subtree initial read.
 LEGACY_GET_INIT_DATA = "TelcoVoiceMgrHal_GetInitData"
-# InitData(bStatus): the dispatcher's ``init`` performs the bStatus=true write
-# (``Devices.Services.VoiceHalInit`` = true) itself; the bStatus=false write is
-# the dispatcher's ``initData`` + ``{"status": false}`` (components/telcovoice),
-# which only a VL built from that source lists.
+# Both InitData states require the explicit initData write operation.
 LEGACY_INIT_DATA = "TelcoVoiceMgrHal_InitData"
 GENERIC_INIT = "init"
 GENERIC_INIT_DATA = "initData"
@@ -232,7 +226,7 @@ TYPE_LABELS = {0: "boolean", 1: "int", 2: "unsignedInt", 3: "string"}
 API_ALIASES = {
     "TelcoVoiceMgrHal_SetLinkUp": "setLinkUp",
     "TelcoVoiceMgrHal_Init": GENERIC_INIT,
-    LEGACY_INIT_DATA: GENERIC_INIT,
+    LEGACY_INIT_DATA: GENERIC_INIT_DATA,
     LEGACY_GET: GENERIC_GET,
     LEGACY_GET_VOICE_SERVICES: GENERIC_GET,
     LEGACY_GET_INIT_DATA: GENERIC_GET,
@@ -612,8 +606,8 @@ def build_command(component, api, parameters_json=None, *, output_pointer=None,
     ``{"params": [{"name": X}]}``. The typed setters and the generic
     ``TelcoVoiceMgrHal_SetParam`` become ``setParameters`` +
     ``{"params": [{"name": X, "value": V, "type": T}]}``. ``GetVoiceServices``
-    / ``GetInitData`` become the VoiceService subtree read, ``InitData`` with
-    ``bStatus=1`` becomes ``init``, and ``EventSubscribe`` becomes
+    / ``GetInitData`` become the VoiceService subtree read, ``InitData`` becomes
+    an explicit ``initData`` Boolean write, and ``EventSubscribe`` becomes
     ``subscribeEvent``. NULL-output variants of the reads (``output_pointer``,
     or ``{"output": null}`` on ``GetPhyInterface``) become the dispatcher's
     ``nullOutput`` operation when the deployed VL lists it. Pointer-fault
@@ -716,15 +710,13 @@ def build_command(component, api, parameters_json=None, *, output_pointer=None,
         if output_pointer is not None or status is None:
             raise UnsupportedByDeployedVL(
                 f"{api}: only a single Boolean bStatus request can be expressed as "
-                f"the flashed VL's {GENERIC_INIT} / {GENERIC_INIT_DATA}")
-        if status:
-            return execution.build_command(component, GENERIC_INIT, **kwargs)
+                f"the flashed VL's {GENERIC_INIT_DATA}")
         if not _deployed_lists(component, GENERIC_INIT_DATA):
             raise UnsupportedByDeployedVL(
                 f"{api}: the flashed VL lists no {GENERIC_INIT_DATA} operation, so the "
-                "bStatus=0 write (Devices.Services.VoiceHalInit = false) cannot be "
+                "Devices.Services.VoiceHalInit write cannot be "
                 "sent; redeploy telcovoice_vl built from components/telcovoice")
-        payload = json.dumps({"status": False}, separators=(",", ":"))
+        payload = json.dumps({"status": status}, separators=(",", ":"))
         return execution.build_command(component, GENERIC_INIT_DATA, payload, **kwargs)
     if api == LEGACY_EVENT_SUBSCRIBE:
         request = _subscribe_request(parameters_json, parameters)
@@ -997,7 +989,7 @@ def adapt_response(api, result, *, request=None):
     preserved under ``raw_output`` whenever the output is rewritten.
     Returns the result unchanged when no json-hal envelope can be decoded, so
     CLI usage errors and ``unknown API`` replies are never relabeled as HAL
-    rejections. ``InitData`` (served by ``init``) and ``EventSubscribe``
+    rejections. ``InitData`` (served by ``initData``) and ``EventSubscribe``
     (served by ``subscribeEvent``) already answer in flat text and are left
     untouched.
     """

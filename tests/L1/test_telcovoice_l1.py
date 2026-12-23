@@ -15,7 +15,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 """TelcoVoice L1 API tests with API/category-local case identifiers.
 
 Fixed initialization inputs are declared at their test decorators. Parameter-
@@ -678,7 +677,6 @@ def _json_safe(parameters):
 def _request_kwargs(api, parameters, output_pointer=None):
     """Prepare faithful transport inputs without executing the API."""
     kwargs = {
-        "infra_recovery": False,
         "timeout_seconds": OPTIONS.get(
             "init_timeout_seconds" if api == "TelcoVoiceMgrHal_Init"
             else "request_timeout_seconds", 150),
@@ -877,11 +875,16 @@ def test_04_telcovoice_init_data(raft_env, case_type, b_status, expected_status)
         _check(result, expected_status)
     finally:
         if not b_status:
-            restored = run(
-                COMPONENT, raft_env, "TelcoVoiceMgrHal_InitData",
-                **_request_kwargs("TelcoVoiceMgrHal_InitData", {"bStatus": 1}),
-            )
-            _check(restored, 0)
+            try:
+                restored = run(
+                    COMPONENT, raft_env, "TelcoVoiceMgrHal_InitData",
+                    **_request_kwargs("TelcoVoiceMgrHal_InitData", {"bStatus": 1}),
+                )
+                _check(restored, 0)
+            except BaseException:
+                from framework.raft.execution import _mark_unrecovered
+                _mark_unrecovered("InitData(true) cleanup did not restore the HAL baseline")
+                raise
             emit("RESTORE", "done: InitData bStatus=1 re-asserted after bStatus=0")
 
 
@@ -985,25 +988,109 @@ def test_10_telcovoice_get_single_parameter(raft_env, case):
 
 
 def _require_call_log_session(raft_env, case, expected):
-    """Gate positive reads on observable session data, not schema membership.
+    """Resolve a live session leaf, then verify it before the original getter.
 
-    Empty successful enumeration is an unmet fixture prerequisite, not proof
-    of an unsupported getter. Failed/malformed enumeration remains a failure.
-    Once any session data is visible, the original getter must still succeed.
+    Discover the required leaf under CallLog unless call_log_parameters maps
+    the API to a verified exact path (for vendors without subtree expansion).
+    Empty successful reads leave the fixture unverified; errors remain failures.
     """
     if case.category != "valid" or expected != 0:
-        return
+        return dict(case.parameters)
+    parameters = dict(case.parameters)
     name = case.parameters.get("ParamName", case.parameters.get("param_name"))
     match = re.fullmatch(
         r"(Device\.Services\.VoiceService\.\d+\.CallLog\.\d+\.Session\.\d+\.).+",
         name or "",
     )
     assert match, "Positive call-log fixture requires an exact session parameter path"
-    session = match.group(1)
-    emit("PREREQUISITE", f"Checking observable call-log session data: {session}")
+    root = name.split(".CallLog.", 1)[0] + ".CallLog."
+    suffix = name[len(match.group(1)):]
+    overrides = OPTIONS.get("call_log_parameters", {})
+    assert isinstance(overrides, dict), "call_log_parameters must map API names to exact leaf paths"
+    override = overrides.get(case.api)
+    if override is not None:
+        assert isinstance(override, str) and re.fullmatch(
+            re.escape(root) + r"\d+\.Session\.\d+\." + re.escape(suffix), override
+        ), "Call-log override must name the same service and leaf with exact instance indexes"
+        name = override
+    else:
+        emit("PREREQUISITE", f"Discovering call-log fixture under {root}")
+        pending, visited, observed = [root], set(), set()
+        leaf_pattern = re.escape(root) + r"\d+\.Session\.\d+\." + re.escape(suffix)
+        candidates = []
+        while pending:
+            query = pending.pop(0)
+            if query in visited:
+                continue
+            assert len(visited) < 64, (
+                "Call-log discovery exceeded 64 subtree queries; configure an exact path override")
+            visited.add(query)
+            emit("PREREQUISITE", f"Enumerating call-log subtree: {query}")
+            discovery = run(
+                COMPONENT, raft_env, compat.GENERIC_GET,
+                parameters_json=json.dumps({"params": [{"name": query}]}),
+                timeout_seconds=150,
+            )
+            _check(discovery, 0)
+            document = compat._envelope(discovery["output"])
+            assert document is not None, "Call-log discovery reply has no JSON envelope"
+            assert document.get("action") == "getParametersResponse", "Unexpected discovery action"
+            assert compat._reply_error(document, compat.GENERIC_GET) is None, "Call-log discovery failed"
+            status = compat._result_status(document)
+            assert status is None or status in compat.SUCCESS_STATUS, "Call-log discovery status failed"
+            entries = document.get("params")
+            assert isinstance(entries, list), "Call-log discovery reply has no params array"
+            assert all(
+                isinstance(entry, dict) and isinstance(entry.get("name"), str)
+                and entry["name"].startswith(query)
+                and ("value" in entry or entry["name"].endswith("."))
+                for entry in entries
+            ), "Call-log discovery contains malformed or unrelated entries"
+            names = [entry["name"] for entry in entries]
+            assert len(names) == len(set(names)), "Call-log discovery contains duplicate parameters"
+            observed.update(names)
+            candidates = sorted(n for n in observed if re.fullmatch(leaf_pattern, n))
+            if candidates:
+                break
+            branches = set()
+            for entry in entries:
+                path = entry["name"]
+                # A count advertises its table, never the indexes within it.
+                count = re.fullmatch(
+                    re.escape(root) + r"(\d+)\.SessionNumberOfEntries", path)
+                if count:
+                    branches.add(root + count.group(1) + ".Session.")
+                # Follow only advertised ancestors of the required leaf.
+                instance = re.match(
+                    re.escape(root) + r"\d+\.Session\.\d+\.", path)
+                if instance:
+                    prefix = instance.group(0)
+                    remainder = path[len(prefix):]
+                    if remainder.endswith(".") and suffix.startswith(remainder):
+                        branches.add(path)
+                    elif not remainder:
+                        branches.add(prefix)
+                    elif suffix.startswith(remainder.split(".", 1)[0] + "."):
+                        branches.add(prefix + remainder.split(".", 1)[0] + ".")
+                    branches.add(prefix)
+                elif re.fullmatch(
+                    re.escape(root) + r"\d+\.(?:Session\.)?", path):
+                    branches.add(path)
+            pending.extend(sorted(branches - visited - set(pending)))
+        if not candidates:
+            pytest.skip(
+                f"No observable {suffix} fixture under {root}. Provision call/session "
+                "data and verify vendor enumeration, or configure "
+                f"call_log_parameters[{case.api!r}] with a verified exact leaf path. "
+                "Empty discovery is not proof of unsupported getter functionality."
+            )
+        name = name if name in candidates else candidates[0]
+    key = "ParamName" if "ParamName" in parameters else "param_name"
+    parameters[key] = name
+    emit("PREREQUISITE", f"Checking exact call-log parameter: {name}")
     result = run(
         COMPONENT, raft_env, compat.GENERIC_GET,
-        parameters_json=json.dumps({"params": [{"name": session}]}),
+        parameters_json=json.dumps({"params": [{"name": name}]}),
         timeout_seconds=150,
     )
     _check(result, 0)
@@ -1021,20 +1108,23 @@ def _require_call_log_session(raft_env, case, expected):
     assert all(
         isinstance(entry, dict)
         and isinstance(entry.get("name"), str)
-        and entry["name"].startswith(session)
+        and entry["name"] == name
         and "value" in entry
         for entry in entries
-    ), "Call-log prerequisite reply contains malformed or out-of-session entries"
+    ), "Call-log prerequisite reply contains malformed or unexpected parameter entries"
+    assert len(entries) <= 1, "Call-log prerequisite reply contains duplicate parameter entries"
     if not entries:
         reason = (
-            f"Call-log prerequisite not established: {session} returned params=[]. "
+            f"Call-log prerequisite not established: exact leaf {name} returned params=[]. "
             "Provision call/session data using the vendor-documented setup and "
-            "verify session enumeration. Empty enumeration does not prove absence "
+            "verify the configured call-log/session indexes and leaf getter. "
+            "Empty leaf data does not prove absence "
             "or lack of getter support; the positive getter was not exercised."
         )
         emit("PREREQUISITE", reason, "warning")
         pytest.skip(reason)
-    emit("PREREQUISITE", "Session data is observable; checking the original getter")
+    emit("PREREQUISITE", "Exact call-log parameter is observable; checking the original getter")
+    return parameters
 
 
 @pytest.mark.feature(name="call_log")
@@ -1042,10 +1132,10 @@ def _require_call_log_session(raft_env, case, expected):
 def test_11_telcovoice_get_call_log_data(raft_env, case):
     """Require observable session data for positive reads; check NULL rejection."""
     expected = _expected(case)
-    _require_call_log_session(raft_env, case, expected)
+    parameters = _require_call_log_session(raft_env, case, expected)
     result = run(
         COMPONENT, raft_env, "TelcoVoiceMgrHal_GetCallLogData",
-        **_request_kwargs("TelcoVoiceMgrHal_GetCallLogData", case.parameters),
+        **_request_kwargs("TelcoVoiceMgrHal_GetCallLogData", parameters),
     )
     _check(result, expected)
 
@@ -1055,11 +1145,11 @@ def test_11_telcovoice_get_call_log_data(raft_env, case):
 def test_12_telcovoice_get_call_log_stats(raft_env, case):
     """Require session data for positive statistics reads; retain negative cases."""
     expected = _expected(case)
-    _require_call_log_session(raft_env, case, expected)
+    parameters = _require_call_log_session(raft_env, case, expected)
     result = run(
         COMPONENT, raft_env, "TelcoVoiceHal_GetCallLogStats",
         **_request_kwargs(
-            "TelcoVoiceHal_GetCallLogStats", case.parameters, case.output_pointer,
+            "TelcoVoiceHal_GetCallLogStats", parameters, case.output_pointer,
         ),
     )
     _check(result, expected)
@@ -1309,11 +1399,68 @@ def _cli_context(config):
 
 
 def _cli_exchange(env, operation, payload, timeout):
-    from framework.raft.execution import build_command
-    command = build_command(REGISTRATION, operation, payload, timeout_seconds=timeout - 5)
-    result = env.run_command_result(command, timeout=timeout)
+    result = run(COMPONENT, env, operation, parameters_json=payload,
+                 timeout_seconds=timeout)
     output, rc = result.get("output", ""), result.get("returncode")
     return output, rc, _cli_envelope(output)
+
+
+def test_diagnostic_exchange_uses_shared_execution(monkeypatch):
+    env = object()
+    payload = '{"params":[{"name":"Device.Services.VoiceService.1.Enable"}]}'
+    calls = []
+    reply = {"action": "getParametersResponse", "params": []}
+
+    def invoke(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"output": json.dumps(reply), "returncode": 0}
+
+    monkeypatch.setattr(sys.modules[__name__], "run", invoke)
+    output, rc, document = _cli_exchange(env, "getParameters", payload, 60)
+    assert (rc, document) == (0, reply)
+    assert output == json.dumps(reply)
+    assert calls == [((COMPONENT, env, "getParameters"),
+                      {"parameters_json": payload, "timeout_seconds": 60})]
+
+
+def test_diagnostic_exchange_does_not_retry_after_recovery_failure(monkeypatch):
+    calls = []
+
+    def invoke(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise RuntimeError("exchange lost; backend recovery completed")
+
+    monkeypatch.setattr(sys.modules[__name__], "run", invoke)
+    with pytest.raises(RuntimeError, match="exchange lost"):
+        _cli_exchange(object(), "setParameters", "{}", 60)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("operation", ["get", "set"])
+def test_diagnostic_parameter_prepares_backend_and_keeps_recovery(monkeypatch, capsys, operation):
+    from types import SimpleNamespace
+    from framework.dut import dut_control
+    env = object()
+    calls = []
+    monkeypatch.setattr(sys.modules[__name__], "_cli_context", lambda _: env)
+    monkeypatch.setitem(OPTIONS, "writes_approved", True)
+    monkeypatch.setattr(dut_control, "ensure_backend",
+                        lambda actual: calls.append(("prepare", actual)))
+
+    def invoke(*args, **kwargs):
+        calls.append(("run", args, kwargs))
+        return {"output": "status: 0\n", "returncode": 0}
+
+    monkeypatch.setattr(sys.modules[__name__], "run", invoke)
+    args = SimpleNamespace(config=None, command=operation,
+                           name="Device.Services.VoiceService.1.Enable",
+                           type="bool", value="true")
+    assert cli_param(args) == 0
+    assert calls[0] == ("prepare", env)
+    assert calls[1][0] == "run"
+    assert calls[1][1][:2] == (COMPONENT, env)
+    assert calls[1][2].get("infra_recovery", True) is True
+    assert capsys.readouterr().out == "status: 0\n"
 
 
 def _cli_get_parameters(env, names, timeout):
@@ -1429,11 +1576,13 @@ def _cli_names_file(path):
 def cli_param(args):
     """get/set one parameter through the legacy API (TelcoVoiceHal_GetSingleParameter /
     TelcoVoiceMgrHal_SetParam<Type>); exit status is the HAL status."""
+    from framework.dut.dut_control import ensure_backend
     env = _cli_context(args.config)
     timeout = OPTIONS.get("request_timeout_seconds", 150)
     if args.command == "get":
+        ensure_backend(env)
         result = run(COMPONENT, env, GET, parameters={"name": args.name},
-                     timeout_seconds=timeout, infra_recovery=False)
+                     timeout_seconds=timeout)
     else:
         if not OPTIONS.get("writes_approved", False):
             raise SystemExit("telcovoice writes_approved is false in the DUT profile")
@@ -1447,8 +1596,9 @@ def cli_param(args):
             value = int(value)
             if args.type == "uint" and value < 0:
                 raise SystemExit("uint value must not be negative")
+        ensure_backend(env)
         result = run(COMPONENT, env, api, parameters={"HalName": args.name, key: value},
-                     timeout_seconds=timeout, infra_recovery=False)
+                     timeout_seconds=timeout)
     sys.stdout.write(result["output"])
     if result.get("raw_output"):
         sys.stdout.write("--- raw VL reply ---\n" + result["raw_output"].rstrip() + "\n")
@@ -2378,7 +2528,8 @@ def test_expand_aliases_marks_legacy_names_deployed():
     assert compat.LEGACY_GET in deployed
     assert compat.LEGACY_GET_VOICE_SERVICES in deployed
     assert "TelcoVoiceMgrHal_Init" in deployed
-    assert compat.LEGACY_INIT_DATA in deployed
+    assert compat.LEGACY_INIT_DATA not in deployed
+    assert compat.LEGACY_INIT_DATA in expand_aliases({"initData"}, compat.API_ALIASES)
     assert compat.LEGACY_GET_INIT_DATA in deployed
     assert set(compat.LEGACY_STAT_GETTERS) <= deployed
     assert compat.LEGACY_EVENT_SUBSCRIBE not in deployed
@@ -2391,14 +2542,14 @@ def test_expand_aliases_marks_legacy_names_deployed():
 
 
 @pytest.mark.parametrize("request_", [{"bStatus": 1}, {"bStatus": True}, {"bStatus": "1"}])
-def test_init_data_true_is_translated_to_init(component, request_):
+def test_init_data_true_is_translated_to_initdata(component, request_):
     cmd = compat.build_command(component, compat.LEGACY_INIT_DATA, json.dumps(request_),
                                timeout_seconds=30)
     args = _args(cmd)
-    assert "--api=init" in args
-    assert not any(a.startswith("--json=") for a in args)
+    assert "--api=initData" in args
+    assert _json_arg(cmd) == {"status": True}
     assert "--timeout=30" in args
-    assert "--api=init" in _args(compat.build_command(
+    assert "--api=initData" in _args(compat.build_command(
         component, compat.LEGACY_INIT_DATA, parameters=request_))
 
 
@@ -2432,14 +2583,45 @@ def test_init_data_false_uses_initdata_when_deployed(component, kwargs, monkeypa
         compat.build_command(component, compat.LEGACY_INIT_DATA, **kwargs))
 
 
-def test_init_data_false_skips_without_deployed_initdata(component, monkeypatch):
+@pytest.mark.parametrize("state", [0, 1])
+def test_init_data_skips_without_deployed_initdata(component, monkeypatch, state):
     monkeypatch.setitem(component.options, "deployed_apis",
                         frozenset({"init", "terminate", "getParameters", "setParameters"}))
     with pytest.raises(compat.UnsupportedByDeployedVL, match="initData"):
-        compat.build_command(component, compat.LEGACY_INIT_DATA, parameters={"bStatus": 0})
-    # bStatus=1 keeps using init regardless of initData availability.
-    assert "--api=init" in _args(
-        compat.build_command(component, compat.LEGACY_INIT_DATA, parameters={"bStatus": 1}))
+        compat.build_command(component, compat.LEGACY_INIT_DATA, parameters={"bStatus": state})
+
+
+def test_dispatcher_init_data_writes_both_states():
+    source = (ROOT / "components/telcovoice/dispatcher/src/telcovoicehal_apis.c").read_text()
+    branch = source.split("static int call_initData(", 1)[1].split(
+        "static int call_terminate(", 1)[0]
+    assert "write_hal_init(status, 0)" in branch
+    assert "!status &&" not in branch
+
+
+@pytest.mark.parametrize("cleanup_error", [
+    RuntimeError("restore failed"), pytest.skip.Exception("restore unavailable"),
+    AssertionError("restore status failed"),
+])
+def test_init_data_cleanup_failure_blocks_later_tests(monkeypatch, cleanup_error):
+    from framework.raft import execution
+    monkeypatch.setattr(execution, "_UNRECOVERED", [])
+    monkeypatch.setattr(sys.modules[__name__], "announce_source", lambda *_: None)
+    monkeypatch.setattr(sys.modules[__name__], "_request_kwargs", lambda *_: {})
+    monkeypatch.setattr(sys.modules[__name__], "_check", lambda *_: None)
+    calls = []
+
+    def invoke(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 2:
+            raise cleanup_error
+        return {"output": "status: 0\n", "returncode": 0}
+
+    monkeypatch.setattr(sys.modules[__name__], "run", invoke)
+    with pytest.raises(type(cleanup_error)):
+        test_04_telcovoice_init_data(object(), "valid", 0, 0)
+    assert len(calls) == 2
+    assert "InitData(true)" in execution.unrecovered_reason()
 
 
 def test_init_data_flat_reply_is_left_untouched():
@@ -2685,37 +2867,106 @@ def test_send_json_failed_reply_is_negative(reply):
     assert adapted["returncode"] == 1
 
 
-def test_telcovoice_cmake_defaults_to_dml():
-    """SDK builds must not silently omit the call-control DML operations."""
-    source = (ROOT / "components/telcovoice/CMakeLists.txt").read_text()
-    assert re.search(
-        r'option\(TELCOVOICE_VL_WITH_DML\s+"[^"]+"\s+ON\s*\)', source,
-    )
-    assert "if(TELCOVOICE_VL_WITH_DML)" in source
-    assert "add_compile_definitions(TELCOVOICE_VL_WITH_DML)" in source
+def test_telcovoice_autotools_dml_is_explicit_and_feature_gated():
+    """The SDK-dependent APIs are opt-in, never advertised in reduced builds."""
+    source = (ROOT / "components/telcovoice/configure.ac").read_text()
+    assert "AC_ARG_ENABLE([dml]" in source
+    assert "[], [enable_dml=no])" in source
+    assert 'AS_IF([test "$enable_dml" = yes]' in source
+    assert "TELCOVOICE_SERVER_DEFINITIONS=-DTELCOVOICE_VL_WITH_DML" in source
     dispatcher = (
         ROOT / "components/telcovoice/dispatcher/src/telcovoicehal_apis.c"
     ).read_text()
-    assert re.search(
-        r'#ifdef TELCOVOICE_VL_WITH_DML\s+'
-        r'" addCallCtrlOutMap addCallCtrlNumberingPlan setLinkUp"\s+#endif',
-        dispatcher,
-    )
-    assert 'else if (!strcmp(api, "setLinkUp"))' in dispatcher
+    registry = dispatcher.split("static const struct api_entry api_entries[] = {", 1)[1]
+    dml_entries = registry.split("#ifdef TELCOVOICE_VL_WITH_DML", 1)[1].split("#endif", 1)[0]
+    for name in ("addCallCtrlOutMap", "addCallCtrlNumberingPlan", "setLinkUp"):
+        assert f'{{"{name}", call_{name}}}' in dml_entries
     assert "TelcoVoiceMgrHal_SetLinkUp((ULONG)number" in dispatcher
 
 
-def test_telcovoice_cmake_requires_real_dml_dependencies():
+def test_telcovoice_autotools_requires_real_dml_dependencies():
     """Source-level guard: DML remains linked to the real SDK, not a stub."""
-    source = (ROOT / "components/telcovoice/CMakeLists.txt").read_text()
+    source = (ROOT / "components/telcovoice/configure.ac").read_text()
     for dependency in (
-        "telcovoicemgr_dml_hal.h", "NAMES telcovoicemgr_hal",
-        "NAMES ccsp_common",
+        "telcovoicemgr_dml_hal.h", "vts_find_library telcovoicemgr_hal",
+        "vts_find_library ccsp_common",
     ):
         assert dependency in source
-    assert 'message(FATAL_ERROR' in source
-    assert '${TELCOVOICE_DML_INCLUDE_DIRS}' in source
-    assert '${TELCOVOICE_DML_LIBRARIES}' in source
+    assert "AC_MSG_ERROR([--enable-dml requires" in source
+    for dependency in ("TELCOVOICE_DML_HAL_LIBRARY", "TELCOVOICE_CCSP_COMMON_LIBRARY"):
+        assert f'vts_require_library "${dependency}" {dependency}' in source
+        assert f'vts_quote "${dependency}"' in source
+    makefile = (ROOT / "components/telcovoice/Makefile.am").read_text()
+    assert "dispatcher/src/telcovoicehal_apis.c" in makefile
+    assert "$(TELCOVOICE_CPPFLAGS)" in makefile
+    assert "-DVL_SERVER $(TELCOVOICE_SERVER_DEFINITIONS)" in makefile
+    assert "libtelcovoice_transport.a $(TELCOVOICE_LIBS) -pthread" in makefile
+
+
+def test_telcovoice_dispatcher_registry_has_one_handler_per_api():
+    source = (ROOT / "components/telcovoice/dispatcher/src/telcovoicehal_apis.c").read_text()
+    registry = source.split("static const struct api_entry api_entries[] = {", 1)[1].split("};", 1)[0]
+    entries = re.findall(r'\{"(\w+)", (call_\w+)\}', registry)
+    expected = {
+        "init", "initData", "terminate", "getParameters", "setParameters",
+        "getSchema", "subscribeEvent", "getEvents", "clearEvents",
+        "firewallRuleData", "nullOutput", "delParam", "addCallCtrlOutMap",
+        "addCallCtrlNumberingPlan", "setLinkUp",
+    }
+    assert {name for name, _ in entries} == expected
+    assert len(entries) == len(expected)
+    assert len({handler for _, handler in entries}) == len(expected)
+    for name, handler in entries:
+        assert handler == f"call_{name}"
+        assert source.count(f"static int {handler}(") == 1
+    dispatch = source.split("static int dispatch(", 1)[1].split(
+        "int telcovoicehal_dispatch_json(", 1)[0]
+    assert "api_entries[i].call(args, out, cap)" in dispatch
+    assert "else if" not in dispatch
+    assert "rc = dispatch(request, args, out, cap);" in source
+    assert "rc = dispatch(api, args, out, cap);" in source
+    listing = source.split("static int list_apis(", 1)[1].split("static int dispatch(", 1)[0]
+    assert "api_entries[i].name" in listing
+    assert "return list_apis(out, cap);" in source
+
+
+@pytest.mark.parametrize("api, request_action, reply_action, writing", [
+    ("getParameters", "getParameters", "getParametersResponse", 0),
+    ("setParameters", "setParameters", "result", 1),
+])
+def test_telcovoice_parameter_handlers_validate_before_transport(
+        api, request_action, reply_action, writing):
+    source = (ROOT / "components/telcovoice/dispatcher/src/telcovoicehal_apis.c").read_text()
+    handler = source.split(f"static int call_{api}(", 1)[1].split("\nstatic int ", 1)[0]
+    assert f"!valid_params(params, {writing})" in handler
+    invocation = f'request_reply("{request_action}", "{reply_action}"'
+    assert invocation in handler
+    assert handler.index("!valid_params") < handler.index(invocation)
+    assert "if (reply) json_object_put(reply);" in handler
+
+
+@pytest.mark.parametrize("api, sdk_function, list_type", [
+    ("addCallCtrlOutMap", "TelcoVoiceMgrHal_AddCallCtrlOutMap",
+     "DML_CALLCONTROL_OUTGOINGMAP_LIST_T"),
+    ("addCallCtrlNumberingPlan", "TelcoVoiceMgrHal_AddCallCtrlNumberingPlan",
+     "DML_CALLCONTROL_NUMBERINGPLAN_LIST_T"),
+])
+def test_telcovoice_list_builder_handlers_call_their_own_sdk_function(api, sdk_function, list_type):
+    source = (ROOT / "components/telcovoice/dispatcher/src/telcovoicehal_apis.c").read_text()
+    handler = source.split(f"static int call_{api}(", 1)[1].split("\n}", 1)[0]
+    assert f"{list_type} list;" in handler
+    assert f"handle = {sdk_function}(" in handler
+    assert "list_builder_args(args," in handler
+    assert "list_builder_result(handle, instance, out, cap)" in handler
+
+
+def test_telcovoice_delete_probe_preserves_exchange_diagnostics():
+    source = (ROOT / "components/telcovoice/dispatcher/src/telcovoicehal_apis.c").read_text()
+    handler = source.split("static int call_delParam(", 1)[1].split("\n}", 1)[0]
+    assert 'request_reply("getParameters", "getParametersResponse"' in handler
+    assert "if (rc == VL_OK)" in handler
+    assert "object was left untouched" in handler
+    assert "object not found by" not in handler
 
 
 # --- Response validation regressions -------------------------------------
@@ -2969,6 +3220,302 @@ def test_compiled_cli_receives_large_response(tmp_path):
         assert body in result.stdout
 
 
+@pytest.mark.parametrize("scenario", [
+    *(("value", key, value) for key in ("ParamName", "param_name")
+      for value in (0, "", False, 42)),
+    ("empty",),
+    *(("malformed", index) for index in range(6)),
+    ("wrong-action",), ("exchange-error",),
+    ("negative", "invalid"), ("negative", "valid"),
+    ("invalid-path",),
+    ("discovery", "ParamName"), ("discovery", "param_name"),
+    ("empty-discovery",), ("different-leaf",), ("discovery-error",),
+    *(("malformed-discovery", index) for index in range(5)),
+    *(("invalid-override", index) for index in range(4)),
+])
+def test_call_log_prerequisite_regression(monkeypatch, scenario):
+    """Read-only fixture resolution regressions; no RAFT fixture or DUT."""
+    from types import SimpleNamespace
+
+    name = ("Device.Services.VoiceService.1.CallLog.2.Session.3."
+            "Source.RTP.PacketsReceived")
+    mode = scenario[0]
+    key = scenario[1] if mode in ("value", "discovery") else "param_name"
+    parameters = {key: name}
+    case = SimpleNamespace(api="GetCallLog", category="valid", parameters=parameters)
+    options = {"call_log_parameters": {case.api: name}}
+    document = {
+        "action": "getParametersResponse",
+        "params": [{"name": name, "value": 0}],
+    }
+    status = 0
+    error = None
+    calls = []
+    events = []
+    expected_calls = 1
+    if mode == "value":
+        document["params"][0]["value"] = scenario[2]
+    elif mode == "empty":
+        document["params"] = []
+        error = pytest.skip.Exception
+    elif mode == "malformed":
+        document["params"] = [
+            None, [{"name": name}],
+            [{"name": name + ".Other", "value": 0}],
+            [{"name": name.rsplit(".", 1)[0] + ".", "value": 0}],
+            [None], [{"name": name, "value": 0}, {"name": name, "value": 0}],
+        ][scenario[1]]
+        error = AssertionError
+    elif mode == "wrong-action":
+        document["action"] = "setParametersResponse"
+        error = AssertionError
+    elif mode in ("exchange-error", "discovery-error"):
+        status = -1
+        error = AssertionError
+    elif mode == "negative":
+        case.category = scenario[1]
+        expected_calls = 0
+    elif mode == "invalid-path":
+        parameters[key] = "Device.Unknown"
+        error = AssertionError
+        expected_calls = 0
+    elif mode == "discovery":
+        parameters[key] = name.replace("CallLog.2.Session.3", "CallLog.1.Session.1")
+        expected_calls = 2
+    elif mode == "empty-discovery":
+        document["params"] = []
+        error = pytest.skip.Exception
+    elif mode == "different-leaf":
+        document["params"][0]["name"] = name.replace(
+            "PacketsReceived", "ReceiveInterarrivalJitter")
+        error = pytest.skip.Exception
+        expected_calls = 3
+    elif mode == "malformed-discovery":
+        document["params"] = [
+            None, [None], [{"name": name}],
+            [{"name": "Device.Other", "value": 0}],
+            [{"name": name, "value": 0}, {"name": name, "value": 0}],
+        ][scenario[1]]
+        error = AssertionError
+    elif mode == "invalid-override":
+        options["call_log_parameters"][case.api] = [
+            "", 42, name.replace("VoiceService.1.", "VoiceService.2."),
+            name.replace("PacketsReceived", "OtherLeaf"),
+        ][scenario[1]]
+        error = AssertionError
+        expected_calls = 0
+    if mode in ("discovery", "empty-discovery", "different-leaf",
+                "discovery-error", "malformed-discovery"):
+        options.clear()
+
+    def fake_run(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {
+            "output": f"status: {status}\n" + json.dumps(document),
+            "returncode": 0 if status == 0 else 1,
+        }
+
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "OPTIONS", options)
+    monkeypatch.setattr(module, "run", fake_run)
+    monkeypatch.setattr(module, "emit", lambda *args: events.append(args))
+    original = dict(parameters)
+    expected = -1 if mode == "negative" else 0
+    if error:
+        with pytest.raises(error):
+            _require_call_log_session(None, case, expected)
+    else:
+        resolved = _require_call_log_session(None, case, expected)
+        assert resolved[key] == name
+        if mode != "negative":
+            assert "original getter" in events[-1][1]
+    assert parameters == original, "Fixture resolution must not mutate shared cases"
+    assert len(calls) == expected_calls
+    for args, kwargs in calls:
+        assert args[2] == compat.GENERIC_GET
+        assert kwargs["timeout_seconds"] == 150
+    if calls and mode in ("value", "discovery"):
+        assert json.loads(calls[-1][1]["parameters_json"]) == {
+            "params": [{"name": name}]}
+    if mode == "discovery":
+        assert json.loads(calls[0][1]["parameters_json"]) == {
+            "params": [{"name": "Device.Services.VoiceService.1.CallLog."}]}
+
+
+@pytest.mark.parametrize("outcome", [
+    "success", "empty", "error", "malformed", "duplicate", "wrong-subtree",
+])
+@pytest.mark.parametrize("name_key", ["ParamName", "param_name"])
+def test_call_log_recursive_discovery(monkeypatch, outcome, name_key):
+    """Enumerate count-only replies and sparse indexes without guessing indexes."""
+    from types import SimpleNamespace
+
+    root = "Device.Services.VoiceService.1.CallLog."
+    suffix = "Source.RTP.ReceiveInterarrivalJitter"
+    leaf = root + "2.Session.7." + suffix
+    original = {name_key: root + "1.Session.1." + suffix}
+    case = SimpleNamespace(api="GetCallLog", category="valid", parameters=dict(original))
+    queries = []
+    replies = {
+        root: [{"name": root + "2.SessionNumberOfEntries", "value": 1}],
+        root + "2.Session.": [{"name": root + "2.Session.7."}],
+        root + "2.Session.7.": [{"name": root + "2.Session.7.Source."}],
+        root + "2.Session.7.Source.": [{"name": root + "2.Session.7.Source.RTP."}],
+        root + "2.Session.7.Source.RTP.": [{"name": leaf, "value": 0}],
+        leaf: [{"name": leaf, "value": 0}],
+    }
+    session_query = root + "2.Session."
+    if outcome == "empty":
+        replies[session_query] = []
+    elif outcome == "malformed":
+        replies[session_query] = [{"name": root + "2.Session.7.Alias"}]
+    elif outcome == "duplicate":
+        replies[session_query] *= 2
+    elif outcome == "wrong-subtree":
+        replies[session_query] = [{"name": root + "9.Session.7.", "value": 0}]
+
+    def fake_run(component, environment, api, **kwargs):
+        assert api == compat.GENERIC_GET
+        query = json.loads(kwargs["parameters_json"])["params"][0]["name"]
+        queries.append(query)
+        assert len(queries) == len(set(queries)), "Repeated subtree query"
+        if outcome == "error" and query == session_query:
+            return {"returncode": 1, "output": "status: -1\nerror: vendor failure"}
+        assert query in replies, f"Unadvertised instance queried: {query}"
+        return {
+            "returncode": 0,
+            "output": "status: 0\n" + json.dumps({
+                "action": "getParametersResponse", "params": replies[query],
+            }),
+        }
+
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "OPTIONS", {})
+    monkeypatch.setattr(module, "run", fake_run)
+    monkeypatch.setattr(module, "emit", lambda *args: None)
+    if outcome == "success":
+        assert _require_call_log_session(None, case, 0) == {name_key: leaf}
+        assert queries[-1] == leaf
+    else:
+        exception = pytest.skip.Exception if outcome == "empty" else AssertionError
+        with pytest.raises(exception):
+            _require_call_log_session(None, case, 0)
+    assert case.parameters == original
+    assert queries[:2] == [root, session_query]
+
+
+def cli_export_workbook(args):
+    """Export L1 cases and schema-backed L2 setter/getter pairs without DUT access."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font
+
+    def fmt(value):
+        if value is None:
+            return "NULL"
+        if isinstance(value, str):
+            return f'"{value}"' if value == "" or " " in value else value
+        return json.dumps(value, separators=(",", ":"))
+
+    def inputs(case):
+        parts = [f"{key}={fmt(value)}" for key, value in case.parameters.items()]
+        if case.output_pointer:
+            parts.append(f"output={case.output_pointer}")
+        return ", ".join(parts) or (
+            "jmsg={}" if case.api == "TelcoVoiceMgrHal_SendJsonRequest" else "void")
+
+    if SCHEMA is None:
+        raise SystemExit("L2 export needs the HAL schema (set TELCOVOICE_HAL_SCHEMA)")
+    inventory = compat.schema_inventory(SCHEMA, VS)
+    leaves = {name: value[0] for name, value in inventory["set"].items()
+              if name in inventory["get"]}
+    cases = [param.values[0] for param in _params()]
+    getters = {case.parameters.get("name"): case for case in reversed(cases)
+               if case.api == GET}
+    rows = [
+        ["TelcoVoiceMgrHal_Init", "void", "valid", "Initialise the TelcoVoice JSON HAL",
+         "SUCCESS", "static", "", ""],
+        ["TelcoVoiceMgrHal_GetVoiceServices", "void", "valid",
+         "Read the voice service inventory", "SUCCESS", "static", "", ""],
+        ["TelcoVoiceMgrHal_GetInitData", "void", "valid",
+         "Read the HAL initialisation data", "SUCCESS", "static", "", ""],
+        ["TelcoVoiceMgrHal_InitData", "bStatus=true", "valid",
+         "Assert the initialised baseline", "SUCCESS", "static", "", ""],
+        ["TelcoVoiceMgrHal_InitData", "bStatus=false", "valid",
+         "Flag de-initialised, then re-assert bStatus=true", "SUCCESS", "static", "", ""],
+    ]
+    l2_rows = []
+    covered = set()
+    kinds = {
+        "read": "Read the parameter and verify status, name, type and value",
+        "write": "Write the value, then restore the snapshot and verify by readback",
+        "overlong": "Write beyond the confirmed string limit; expect rejection",
+        "rejected-write": "Write must be rejected; readback proves no state change",
+    }
+    setter_apis = {SET, *(entry[0] for entry in TYPED.values())}
+    for case in cases:
+        description = kinds.get(case.kind, f"Call {case.api} and verify the reported HAL status")
+        if case.reason:
+            description += f". Skipped: {case.reason}"
+        expected = ("SUCCESS" if case.expected == 0 else
+                    "FAILURE" if case.expected == -1 or case.category != "valid" else
+                    "SUCCESS (requires write approval; otherwise skipped)")
+        rows.append([case.api, inputs(case), f"{case.category} | {case.label}",
+                     description, expected, case.source, "", ""])
+        name = case.parameters.get("HalName", case.parameters.get("pName"))
+        if (case.api not in setter_apis or case.category != "valid"
+                or name not in leaves or name not in getters):
+            continue
+        covered.add(name)
+        value = next((case.parameters[key] for key in
+                      ("pValue", "bValue", "iValue", "uValue", "sValue")
+                      if key in case.parameters), None)
+        description = (
+            f"Set {name} = {fmt(value)} with {case.api}, read it back with "
+            f"{GET} and verify the returned value equals the written value; "
+            "restore the snapshot afterwards")
+        if case.reason:
+            description += f". Skipped: {case.reason}"
+        l2_rows.append([
+            name, {0: "boolean", 1: "int", 2: "unsignedInt", 3: "string"}[leaves[name]],
+            case.api, inputs(case), GET, inputs(getters[name]),
+            f"valid | set-then-get | {case.label}", description,
+            "Set SUCCESS; Get returns the written value", case.source, "", "",
+        ])
+    missing = sorted(set(leaves) - covered)
+    if missing:
+        print(f"WARNING: {len(missing)} schema set+get leaves have no executed setter "
+              f"case: {missing[:5]}{' ...' if len(missing) > 5 else ''}")
+    workbook = Workbook()
+    for sheet, headers, data, widths in (
+        (workbook.active,
+         ("No", "HAL API", "Input", "Test Scenario", "Test Case Description",
+          "Result", "Static/Dynamic", "Test Result", "Questions"),
+         rows, (6, 42, 70, 40, 60, 24, 14, 12, 20)),
+        (workbook.create_sheet("TELCOVOICE_L2_Testcases"),
+         ("No", "Parameter", "Schema Type", "Set API", "Set Input", "Get API",
+          "Get Input", "Test Scenario", "Test Case Description", "Expected Result",
+          "Static/Dynamic", "Test Result", "Questions"),
+         l2_rows, (6, 60, 13, 34, 60, 34, 60, 40, 70, 36, 14, 12, 20)),
+    ):
+        if sheet is workbook.active:
+            sheet.title = "TELCOVOICE_L1_Testcases"
+        sheet.append(list(headers))
+        for cell in sheet[1]:
+            cell.font = Font(bold=True)
+        for number, row in enumerate(data, 1):
+            sheet.append([number, *row])
+        for index, width in enumerate(widths):
+            sheet.column_dimensions[chr(ord("A") + index)].width = width
+        for row in sheet.iter_rows(min_row=2):
+            for cell in row:
+                cell.alignment = Alignment(wrap_text=True, vertical="top")
+        sheet.freeze_panes = "A2"
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    workbook.save(output)
+    print(f"Wrote {len(rows)} L1 and {len(l2_rows)} L2 test cases to {output}")
+
+
 def main(argv=None):
     import argparse
     import os
@@ -2977,6 +3524,12 @@ def main(argv=None):
     parser.add_argument("--config", default=os.environ.get("RAFT_CONFIG"),
                         help="RAFT rack config (default: $RAFT_CONFIG, else configs/rack.yml)")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    export = sub.add_parser("export-workbook", help=cli_export_workbook.__doc__)
+    export.add_argument(
+        "--output", type=Path,
+        default=ROOT / "tests/L1/telcovoice/TelcoVoice_HAL_L1_TestCases.xlsx")
+    export.set_defaults(func=cli_export_workbook)
 
     get = sub.add_parser("get", help="read one parameter")
     get.add_argument("name")
@@ -3014,6 +3567,86 @@ def main(argv=None):
     if args.command.startswith("reclassify") and not (args.report or args.dut_output):
         parser.error("provide --report or --dut-output")
     return args.func(args)
+
+
+@pytest.mark.parametrize("relative,ignored", [
+    ("L2", True),
+    ("L2/telcovoice/test_telcovoice_l2.py", True),
+    ("L1/telcovoice/test_telcovoice_l1.py", None),
+    ("L1/mta", True),
+    ("unit/test_mta_design.py", None),
+])
+def test_collection_filters_unselected_directories_before_import(relative, ignored):
+    from types import SimpleNamespace
+    from framework.core import core
+
+    config = SimpleNamespace(_hal_selection=core.Selection(
+        components=("telcovoice",), levels=("L1",),
+        api=None, case_type=None, case_id=None,
+    ))
+    path = core.get_settings().root / "tests" / relative
+    assert core.pytest_ignore_collect(path, config) is ignored
+
+
+def _guard_request(*, marked=False, fixtures=()):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        node=SimpleNamespace(get_closest_marker=lambda name: marked if name == "raft" else None),
+        fixturenames=fixtures,
+        config=SimpleNamespace(getoption=lambda *args, **kwargs: 0),
+    )
+
+
+@pytest.mark.parametrize("mode", ["same-host", "remote"])
+@pytest.mark.parametrize("marked,fixtures", [(True, ()), (False, ("raft_env",))])
+def test_unrecovered_dut_skips_before_backend_preparation(monkeypatch, mode, marked, fixtures):
+    from framework.core import core
+    from framework.raft import execution
+
+    monkeypatch.setenv("RAFT_BACKEND_MODE", mode)
+    monkeypatch.setenv("RAFT_CONFIG", "unused-rack.yml")
+    monkeypatch.setattr(execution, "_UNRECOVERED", ["InitData(true) cleanup failed"])
+
+    def unexpected(*args):
+        pytest.fail("Backend preparation must not run after failed cleanup")
+
+    with pytest.raises(pytest.skip.Exception, match=r"InitData\(true\)"):
+        core.prepare_raft_backend.__wrapped__(
+            _guard_request(marked=marked, fixtures=fixtures), unexpected)
+
+
+def test_unrecovered_dut_does_not_block_host_only_tests(monkeypatch):
+    from framework.core import core
+    from framework.raft import execution
+
+    monkeypatch.setattr(execution, "_UNRECOVERED", ["DUT unavailable"])
+    calls = []
+    core.prepare_raft_backend.__wrapped__(_guard_request(), lambda *args: calls.append(args))
+    assert calls == []
+
+
+def test_healthy_same_host_does_not_prepare_remote_backend(monkeypatch):
+    from framework.core import core
+    from framework.raft import execution
+
+    monkeypatch.setenv("RAFT_BACKEND_MODE", "same-host")
+    monkeypatch.setattr(execution, "_UNRECOVERED", [])
+    calls = []
+    core.prepare_raft_backend.__wrapped__(
+        _guard_request(marked=True), lambda *args: calls.append(args))
+    assert calls == []
+
+
+def test_healthy_remote_without_config_skips(monkeypatch):
+    from framework.core import core
+    from framework.raft import execution
+
+    monkeypatch.setenv("RAFT_BACKEND_MODE", "remote")
+    monkeypatch.delenv("RAFT_CONFIG", raising=False)
+    monkeypatch.setattr(execution, "_UNRECOVERED", [])
+    with pytest.raises(pytest.skip.Exception, match="Set RAFT_CONFIG"):
+        core.prepare_raft_backend.__wrapped__(_guard_request(marked=True), lambda *args: None)
 
 
 if __name__ == "__main__":
