@@ -142,7 +142,28 @@ def _resolve_inputs(value, index):
 
 
 HOST_ONLY = os.environ.get("TELCOVOICE_L1_HOST_ONLY") == "1"
-SCHEMA = None if HOST_ONLY else load_schema(OPTIONS, ROOT)
+
+
+def _parse_cli_config(argv=None):
+    import argparse
+
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--config", default=os.environ.get("RAFT_CONFIG") or "configs/rack.yml")
+    return parser.parse_known_args(argv)[0].config
+
+
+def _load_schema_for_config(config):
+    if HOST_ONLY:
+        return None
+    if config and not (os.environ.get("TELCOVOICE_HAL_SCHEMA") or OPTIONS.get("hal_schema_path")):
+        from framework.raft.execution import RaftEnvironment
+        return load_schema(
+            OPTIONS, ROOT, read_remote=RaftEnvironment(config, COMPONENT).run_command_result)
+    return load_schema(OPTIONS, ROOT)
+
+
+CLI_CONFIG = _parse_cli_config() if __name__ == "__main__" else None
+SCHEMA = _load_schema_for_config(CLI_CONFIG)
 SETTER_PREFIX = PREFIX if SCHEMA is not None else "Device.Services.VoiceService.1."
 
 
@@ -257,6 +278,7 @@ _original_names = {row["name"] for row in _original_setters}
 SETTER_INVENTORY = _original_setters + tuple(
     row for row in INVENTORY
     if PREFIX + row["name"] in CONFIRMED_WRITABLE_PARAMETERS
+    and PREFIX + row["name"] not in DUT_REJECTED_SETTERS
     and row["name"] not in _original_names
 )
 if not {PREFIX + row["name"] for row in SETTER_INVENTORY} <= CONFIRMED_WRITABLE_PARAMETERS:
@@ -780,8 +802,13 @@ def _restore_parameter(raft_env, case, parameters):
         try:
             yield
         finally:
-            assert _read(raft_env, name, case.dm_type) == original, (
-                f"{case.identity}: rejected write changed {name}")
+            try:
+                assert _read(raft_env, name, case.dm_type) == original, (
+                    f"{case.identity}: rejected write changed {name}")
+            except BaseException:
+                from framework.raft.execution import _mark_unrecovered
+                _mark_unrecovered(f"{case.identity}: rejected-write cleanup could not verify {name}")
+                raise
             emit("RESTORE", f"done: {name} still {original!r} after the rejected write")
         return
 
@@ -801,9 +828,14 @@ def _restore_parameter(raft_env, case, parameters):
         yield
     finally:
         # Restore even on unexpected HAL success/failure or assertion failure.
-        _check(_invoke(raft_env, restore_api, restore), 0)
-        assert _read(raft_env, name, case.dm_type) == original, (
-            f"{case.identity}: restoration readback mismatch for {name}")
+        try:
+            _check(_invoke(raft_env, restore_api, restore), 0)
+            assert _read(raft_env, name, case.dm_type) == original, (
+                f"{case.identity}: restoration readback mismatch for {name}")
+        except BaseException:
+            from framework.raft.execution import _mark_unrecovered
+            _mark_unrecovered(f"{case.identity}: parameter cleanup could not restore {name}")
+            raise
         emit("RESTORE", f"done: {name} restored to {original!r} and verified by readback")
 
 
@@ -1270,6 +1302,9 @@ def _restore_link_state(raft_env):
                 assert _read(raft_env, PREFIX + leaf, kind) == original[leaf]
             except (Exception, pytest.skip.Exception, pytest.fail.Exception) as exc:
                 errors.append(f"{leaf}: restoration readback failed: {exc}")
+        if errors:
+            from framework.raft.execution import _mark_unrecovered
+            _mark_unrecovered("Link-state cleanup failed: " + "; ".join(errors))
         assert not errors, "Link-state cleanup failed: " + "; ".join(errors)
 
 
@@ -1437,6 +1472,53 @@ def test_host_only_import_does_not_discover_schema(monkeypatch):
                    "__test__", True) is not False
 
 
+@pytest.mark.parametrize("config_args,environment,expected", [
+    (["--config", "selected.yml"], None, "selected.yml"),
+    (["--config=selected.yml"], "other.yml", "selected.yml"),
+    ([], "environment.yml", "environment.yml"),
+    ([], None, "configs/rack.yml"),
+])
+def test_cli_schema_and_execution_use_selected_config(
+        monkeypatch, config_args, environment, expected):
+    from types import SimpleNamespace
+    from framework.raft import execution
+
+    module = sys.modules[__name__]
+    if environment is None:
+        monkeypatch.delenv("RAFT_CONFIG", raising=False)
+    else:
+        monkeypatch.setenv("RAFT_CONFIG", environment)
+    monkeypatch.delenv("TELCOVOICE_HAL_SCHEMA", raising=False)
+    monkeypatch.delitem(OPTIONS, "hal_schema_path", raising=False)
+    monkeypatch.setattr(module, "HOST_ONLY", False)
+    selected = _parse_cli_config([*config_args, "get", "Alias"])
+    assert selected == expected
+    connections, commands, executions = [], [], []
+    schema = {"definitions": {}}
+
+    def read_remote(command, timeout):
+        commands.append((command, timeout))
+        document = ({"hal_schema_path": "/tmp/selected-schema.json"}
+                    if len(commands) == 1 else schema)
+        return {"returncode": 0, "output": json.dumps(document)}
+
+    def environment_factory(config, component):
+        connections.append((config, component))
+        return SimpleNamespace(run_command_result=read_remote)
+
+    monkeypatch.setattr(execution, "RaftEnvironment", environment_factory)
+    assert _load_schema_for_config(selected) == schema
+    assert connections == [(expected, COMPONENT)]
+    assert commands == [
+        ("cat " + shlex.quote(OPTIONS["conf_file"]), 120),
+        ("cat /tmp/selected-schema.json", 120),
+    ]
+    monkeypatch.setattr(module, "CLI_CONFIG", selected)
+    monkeypatch.setattr(module, "cli_param", lambda args: executions.append(args.config))
+    main([*config_args, "get", "Alias"])
+    assert executions == [expected]
+
+
 def test_normal_import_still_requires_schema(monkeypatch):
     import runpy
 
@@ -1444,6 +1526,31 @@ def test_normal_import_still_requires_schema(monkeypatch):
     monkeypatch.setattr(compat, "load_schema", lambda *args, **kwargs: None)
     with pytest.raises(ValueError, match="requires a HAL schema"):
         runpy.run_path(str(Path(__file__)))
+
+
+def test_positive_setter_inventory_excludes_rejected_names():
+    source = Path(__file__).read_text()
+    construction = source[
+        source.index("INVENTORY = _inventory()"):
+        source.index('if not {PREFIX + row["name"] for row in SETTER_INVENTORY}')
+    ]
+    valid = {"name": "Alias", "type": "string", "observed": "voice"}
+    rejected = {"name": "ReadOnlyLeaf", "type": "string", "observed": "fixed"}
+
+    def inventory(*, setters=False, category="valid"):
+        if not setters:
+            return (valid, rejected)
+        return (rejected,) if category == "invalid" else (valid,)
+
+    namespace = {
+        "_inventory": inventory, "PREFIX": PREFIX, "SETTER_PREFIX": PREFIX,
+    }
+    exec(compile(construction, str(Path(__file__)), "exec"), namespace)
+
+    assert namespace["SETTER_INVENTORY"] == (valid,)
+    assert namespace["_rejected_rows"] == (rejected,)
+    assert PREFIX + rejected["name"] in namespace["CONFIRMED_WRITABLE_PARAMETERS"]
+    assert PREFIX + rejected["name"] in namespace["DUT_REJECTED_SETTERS"]
 
 
 @pytest.mark.parametrize("fixtures,raft_marked,skipped", [
@@ -2076,8 +2183,10 @@ def test_link_up_requires_deployed_capability(component, monkeypatch):
             "ipAddrFamily": "IPv6", "wanIpAddress": "2001:db8::1"})
 
 
-@pytest.mark.parametrize("cleanup_failure", [False, True, "skip"])
+@pytest.mark.parametrize("cleanup_failure", [False, True, "skip", "readback"])
 def test_link_up_restores_every_parameter_after_failure(monkeypatch, cleanup_failure):
+    from framework.raft import execution
+    monkeypatch.setattr(execution, "_UNRECOVERED", [])
     module = sys.modules[__name__]
     values = {"X_RDK_DnsServers": "2001:db8::53", "X_RDK_BoundIpAddr": "2001:db8::1",
               "X_RDK_IpAddressFamily": "IPv6", "X_RDK_Enable": "1"}
@@ -2086,11 +2195,13 @@ def test_link_up_restores_every_parameter_after_failure(monkeypatch, cleanup_fai
     def read(env, name, kind):
         assert kind == "string"
         reads.append(name)
+        if cleanup_failure == "readback" and len(reads) > 4:
+            return "changed"
         return values[name.removeprefix(PREFIX)]
 
     def invoke(env, api, payload):
         writes.append((api, payload))
-        if cleanup_failure and len(writes) == 1:
+        if cleanup_failure in (True, "skip") and len(writes) == 1:
             if cleanup_failure == "skip":
                 pytest.skip("injected cleanup skip")
             raise RuntimeError("injected cleanup failure")
@@ -2107,6 +2218,65 @@ def test_link_up_restores_every_parameter_after_failure(monkeypatch, cleanup_fai
     assert [p["HalName"] for _, p in writes] == [PREFIX + leaf for leaf in values]
     assert writes[-1] == (SET + "String", {"HalName": PREFIX + "X_RDK_Enable", "sValue": "1"})
     assert len(reads) == 8
+    assert bool(execution.unrecovered_reason()) is bool(cleanup_failure)
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+@pytest.mark.parametrize("failure_mode", ["none", "write", "read", "mismatch", "skip", "fail"])
+def test_parameter_cleanup_marks_unrecovered(monkeypatch, rejected, failure_mode):
+    from types import SimpleNamespace
+    from framework.raft import execution
+
+    monkeypatch.setattr(execution, "_UNRECOVERED", [])
+    module = sys.modules[__name__]
+    name = PREFIX + "Alias"
+    case = SimpleNamespace(
+        kind="rejected-write" if rejected else "write",
+        dm_type="string", identity="cleanup-regression",
+    )
+    monkeypatch.setattr(module, "INVENTORY", ({"name": "Alias"},))
+    monkeypatch.setattr(module, "_approved", lambda: {name})
+    monkeypatch.setattr(module, "_check", lambda *_: None)
+    reads = []
+
+    def read(*args):
+        reads.append(args)
+        if len(reads) > 1:
+            if failure_mode == "read":
+                raise RuntimeError("read failed")
+            if failure_mode == "mismatch":
+                return "changed"
+            if rejected and failure_mode == "skip":
+                pytest.skip("read unavailable")
+            if rejected and failure_mode == "fail":
+                pytest.fail("read failed")
+        return "original"
+
+    def invoke(*args):
+        if failure_mode == "write":
+            raise RuntimeError("restore failed")
+        if failure_mode == "skip":
+            pytest.skip("restore unavailable")
+        if failure_mode == "fail":
+            pytest.fail("restore failed")
+        return {}
+
+    monkeypatch.setattr(module, "_read", read)
+    monkeypatch.setattr(module, "_invoke", invoke)
+    failed = failure_mode != "none" and not (rejected and failure_mode == "write")
+    if failed:
+        error = (pytest.skip.Exception if failure_mode == "skip" else
+                 pytest.fail.Exception if failure_mode == "fail" else
+                 AssertionError if failure_mode == "mismatch" else RuntimeError)
+        with pytest.raises(error):
+            with _restore_parameter(None, case, {"HalName": name}):
+                pass
+    else:
+        with _restore_parameter(None, case, {"HalName": name}):
+            pass
+    assert bool(execution.unrecovered_reason()) is failed
+    if failed:
+        assert name in execution.unrecovered_reason()
 
 
 def test_link_up_snapshot_failure_never_writes(monkeypatch):
@@ -3599,7 +3769,7 @@ def main(argv=None):
     import os
     parser = argparse.ArgumentParser(
         prog="test_telcovoice_l1.py", description="TelcoVoice DUT tooling (see module header).")
-    parser.add_argument("--config", default=os.environ.get("RAFT_CONFIG"),
+    parser.add_argument("--config", default=CLI_CONFIG or os.environ.get("RAFT_CONFIG"),
                         help="RAFT rack config (default: $RAFT_CONFIG, else configs/rack.yml)")
     sub = parser.add_subparsers(dest="command", required=True)
 

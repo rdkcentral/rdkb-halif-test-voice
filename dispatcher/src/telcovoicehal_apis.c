@@ -312,6 +312,7 @@ static int call_initData(json_object *args, char *out, size_t cap)
                        "error: HAL operation failed\n"
                        "reason: vendor rejected the requested operation");
     if (result != EXCHANGE_OK) return failure("VoiceHalInit write", out, cap);
+    ready = status;
     return message(out, cap, VL_OK, status ? "initialized: true\nhalInit: true"
                                           : "initialized: true\nhalInit: false");
 }
