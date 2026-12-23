@@ -1732,6 +1732,76 @@ def test_live_getter_requires_successful_value(monkeypatch, rc, doc, expected):
     assert (None if returned is None else set(returned)) == expected
 
 
+@pytest.mark.parametrize("probe_failure,cleanup_failure", [
+    ("none", None),
+    ("normalized", None),
+    ("write", None),
+    ("read", None),
+    ("missing", None),
+    ("none", "write"),
+    ("none", "read"),
+    ("none", "mismatch"),
+    ("write", "mismatch"),
+])
+def test_setter_probe_always_restores_snapshot(
+        monkeypatch, tmp_path, probe_failure, cleanup_failure):
+    from types import SimpleNamespace
+    from framework.raft import execution
+
+    module = sys.modules[__name__]
+    monkeypatch.setattr(execution, "_UNRECOVERED", [])
+    monkeypatch.setitem(OPTIONS, "hardware_approved", True)
+    monkeypatch.setitem(OPTIONS, "writes_approved", True)
+    monkeypatch.setattr(module, "_cli_prepare", lambda *_: (
+        SimpleNamespace(config="mock-rack.yml"), "mock-time", tmp_path))
+    monkeypatch.setattr(module, "_cli_log", lambda *_: None)
+    monkeypatch.setattr(module, "_inventory", lambda **kwargs: (
+        ({"name": "Alias", "type": "string"},) if kwargs["category"] == "valid" else ()))
+    name = SETTER_PREFIX + "Alias"
+    state, writes, verified = ["original"], [], []
+
+    def write(env, target, label, value, timeout):
+        writes.append((target, label, value))
+        if len(writes) == 1:
+            state[0] = "normalized"
+            if probe_failure == "write":
+                raise RuntimeError("probe write failed")
+            if probe_failure == "none":
+                state[0] = value
+        else:
+            if cleanup_failure == "write":
+                raise RuntimeError("cleanup write failed")
+            state[0] = "changed" if cleanup_failure == "mismatch" else value
+        return "status: 0", 0, None
+
+    def read(env, names, timeout):
+        if len(writes) == 1:
+            if probe_failure == "read":
+                raise RuntimeError("probe read failed")
+            if probe_failure == "missing":
+                return "", 1, None
+        elif len(writes) == 2:
+            verified.append(True)
+            if cleanup_failure == "read":
+                raise RuntimeError("cleanup read failed")
+        return "", 0, {name: {"type": "string", "value": state[0]}}
+
+    monkeypatch.setattr(module, "_cli_set_parameter", write)
+    monkeypatch.setattr(module, "_cli_get_parameters", read)
+    args = SimpleNamespace(
+        allow_dut_state_changes=True, api=None, names_file=None, timeout=1)
+    if cleanup_failure or probe_failure in ("write", "read", "missing"):
+        with pytest.raises(RuntimeError):
+            cli_probe_setters(args)
+    else:
+        assert cli_probe_setters(args) == 0
+    assert writes == [(name, "string", "original")] * 2
+    assert bool(verified) is (cleanup_failure != "write")
+    assert bool(execution.unrecovered_reason()) is bool(cleanup_failure)
+    if not cleanup_failure:
+        assert state[0] == "original"
+
+
 def _cli_prepare(args, subdir):
     from datetime import datetime, timezone
     from framework.dut.dut_control import ensure_backend
@@ -1950,26 +2020,35 @@ def cli_probe_setters(args):
             verdicts[name] = verdict
             _cli_log(f"  [{index}/{len(names)}] {name}: skipped action parameter")
             continue
-        output, rc, doc = _cli_set_parameter(env, name, label, value, args.timeout)
-        raw.append({"step": "write", "name": name, "value": value, "type": label, "rc": rc, "output": output})
-        support, detail = _cli_classify_write(output, rc, doc)
-        verdict.update(support=support, detail=detail)
-        output, rc, returned = _cli_get_parameters(env, [name], args.timeout)
-        raw.append({"step": "readback", "name": name, "rc": rc, "output": output})
-        after = (returned or {}).get(name)
-        if after is None:
-            verdict["readback"] = "name missing after the write"
-            raise RuntimeError(f"Cannot verify state after setter probe: {name}; stop probing")
-        elif str(after.get("value")) != str(current):
-            verdict["readback"] = f"value changed {current!r} -> {after.get('value')!r}; original rewritten"
+        try:
             output, rc, doc = _cli_set_parameter(env, name, label, value, args.timeout)
-            raw.append({"step": "restore", "name": name, "rc": rc, "output": output})
-            _, restore_rc, restored = _cli_get_parameters(env, [name], args.timeout)
-            if (restore_rc != 0 or name not in (restored or {}) or
-                    str(restored[name].get("value")) != str(current)):
-                raise RuntimeError(f"Setter probe restoration failed: {name}; stop probing")
-        else:
-            verdict["readback"] = "unchanged"
+            raw.append({"step": "write", "name": name, "value": value, "type": label, "rc": rc, "output": output})
+            support, detail = _cli_classify_write(output, rc, doc)
+            verdict.update(support=support, detail=detail)
+            output, rc, returned = _cli_get_parameters(env, [name], args.timeout)
+            raw.append({"step": "readback", "name": name, "rc": rc, "output": output})
+            after = (returned or {}).get(name)
+            if rc != 0 or after is None:
+                verdict["readback"] = "name missing or readback failed after the write"
+                raise RuntimeError(f"Cannot verify state after setter probe: {name}; stop probing")
+            verdict["readback"] = ("unchanged" if str(after.get("value")) == str(current)
+                                   else f"value changed {current!r} -> {after.get('value')!r}; original rewritten")
+        finally:
+            try:
+                output, rc, doc = _cli_set_parameter(env, name, label, value, args.timeout)
+                raw.append({"step": "restore", "name": name, "rc": rc, "output": output})
+                # A rejected same-value setter may reject restoration too.
+                # Only independent readback can prove the snapshot is intact.
+                output, restore_rc, restored = _cli_get_parameters(env, [name], args.timeout)
+                raw.append({"step": "restore-readback", "name": name,
+                            "rc": restore_rc, "output": output})
+                if (rc != 0 or restore_rc != 0 or name not in (restored or {}) or
+                        str(restored[name].get("value")) != str(current)):
+                    raise RuntimeError(f"Setter probe restoration failed: {name}; stop probing")
+            except BaseException:
+                from framework.raft.execution import _mark_unrecovered
+                _mark_unrecovered(f"Setter probe cleanup could not restore {name}")
+                raise
         verdicts[name] = verdict
         _cli_log(f"  [{index}/{len(names)}] {name}: {support.upper()} ({detail[:60]})")
     _cli_log(f"Probe finished in {time.time() - started:.0f}s")
