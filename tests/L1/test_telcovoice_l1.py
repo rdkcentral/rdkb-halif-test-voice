@@ -33,10 +33,15 @@ or by the legacy "API/category/Case_ID" identity (positional, fragile). Approved
 parameter writes are snapshotted and restored, even when an assertion fails.
 Unsupported pointer, fault-injection, and event-fixture contracts remain
 individually visible skips.
+
+For host-only checks, set TELCOVOICE_L1_HOST_ONLY=1. This uses local API
+fixtures only, never discovers a DUT schema, and does not collect raft_env tests.
+Normal DUT runs still require and validate the HAL schema.
 """
 import ctypes
 import errno
 import json
+import os
 import re
 import shlex
 import socket
@@ -82,7 +87,7 @@ REGISTRATION = get_settings().components[COMPONENT]
 OPTIONS = REGISTRATION.options
 VS = OPTIONS["voice_service_index"]
 PREFIX = f"Device.Services.VoiceService.{VS}."
-ACTION_PARAMETERS = frozenset("Device.Services.VoiceService.1." + name for name in (
+ACTION_PARAMETERS = frozenset(PREFIX + name for name in (
     "X_RDK_FactoryReset",
     "SIP.Network.1.X_RDK-Central_COM_NetworkDisconnect",
     "POTS.FXS.1.DiagTests.DiagnosticsState", "POTS.FXS.1.DiagTests.TestSelector",
@@ -136,13 +141,15 @@ def _resolve_inputs(value, index):
     return value
 
 
-SCHEMA = load_schema(OPTIONS, ROOT)
+HOST_ONLY = os.environ.get("TELCOVOICE_L1_HOST_ONLY") == "1"
+SCHEMA = None if HOST_ONLY else load_schema(OPTIONS, ROOT)
 SETTER_PREFIX = PREFIX if SCHEMA is not None else "Device.Services.VoiceService.1."
 
 
 def _load_inputs():
     profile = _resolve_inputs(load_profile(REGISTRATION.profile, {}), VS)
-    profile = apply_schema(profile, SCHEMA, VS)
+    if not HOST_ONLY:
+        profile = apply_schema(profile, SCHEMA, VS)
     for api, section in profile.items():
         if api in API_COUNTS and api not in STATIC_APIS:
             name_key = "name" if api == GET else "HalName" if api in {
@@ -256,7 +263,7 @@ if not {PREFIX + row["name"] for row in SETTER_INVENTORY} <= CONFIRMED_WRITABLE_
     raise ValueError("Setter inventory contains an unconfirmed writable target")
 if not {row["name"] for row in SETTER_INVENTORY} <= {row["name"] for row in INVENTORY}:
     raise ValueError("Setter targets require independent getter records")
-for _category in (() if SCHEMA is not None else ("valid", "invalid")):
+for _category in (() if HOST_ONLY or SCHEMA is not None else ("valid", "invalid")):
     if any(record["parameters"]["pName"] not in CONFIRMED_WRITABLE_PARAMETERS
            for record in _local_records(PROFILE, SET, _category)):
         raise ValueError("Generic setter contains an unconfirmed writable target")
@@ -1237,7 +1244,7 @@ def _restore_link_state(raft_env):
         ("X_RDK_DnsServers", "string"),
         ("X_RDK_BoundIpAddr", "string"),
         ("X_RDK_IpAddressFamily", "string"),
-        ("X_RDK_Enable", "uint"),
+        ("X_RDK_Enable", "string"),
     )
     original = {leaf: _read(raft_env, PREFIX + leaf, kind)
                 for leaf, kind in targets}
@@ -1405,6 +1412,71 @@ def _cli_exchange(env, operation, payload, timeout):
     return output, rc, _cli_envelope(output)
 
 
+def test_host_only_import_does_not_discover_schema(monkeypatch):
+    import runpy
+
+    def unexpected_schema(*args, **kwargs):
+        raise AssertionError("Host-only import must not discover a DUT schema")
+
+    monkeypatch.setenv("TELCOVOICE_L1_HOST_ONLY", "1")
+    monkeypatch.setenv("RAFT_CONFIG", "/nonexistent/host-only-rack.yml")
+    monkeypatch.setenv("TELCOVOICE_HAL_SCHEMA", "/nonexistent/host-only-schema.json")
+    monkeypatch.setattr(compat, "load_schema", unexpected_schema)
+    namespace = runpy.run_path(str(Path(__file__)))
+    assert namespace["HOST_ONLY"] is True
+    assert namespace["SCHEMA"] is None
+    assert isinstance(namespace["CASES"], tuple)
+    from inspect import signature
+    dut_tests = [
+        test for name, test in namespace.items()
+        if name.startswith("test_") and "raft_env" in signature(test).parameters
+    ]
+    assert dut_tests
+    assert all(test.__test__ is False for test in dut_tests)
+    assert getattr(namespace["test_diagnostic_exchange_uses_shared_execution"],
+                   "__test__", True) is not False
+
+
+def test_normal_import_still_requires_schema(monkeypatch):
+    import runpy
+
+    monkeypatch.delenv("TELCOVOICE_L1_HOST_ONLY", raising=False)
+    monkeypatch.setattr(compat, "load_schema", lambda *args, **kwargs: None)
+    with pytest.raises(ValueError, match="requires a HAL schema"):
+        runpy.run_path(str(Path(__file__)))
+
+
+@pytest.mark.parametrize("fixtures,raft_marked,skipped", [
+    ([], False, False),
+    (["raft_env"], False, True),
+    ([], True, True),
+])
+def test_hardware_approval_policy_only_applies_to_dut(
+        monkeypatch, fixtures, raft_marked, skipped):
+    from types import SimpleNamespace
+
+    markers = {"component": pytest.mark.component("telcovoice")}
+    if raft_marked:
+        markers["raft"] = pytest.mark.raft
+    added = []
+    item = SimpleNamespace(
+        fixturenames=fixtures, get_closest_marker=markers.get,
+        add_marker=added.append,
+    )
+    component = SimpleNamespace(options={**OPTIONS, "hardware_approved": False})
+    monkeypatch.setattr(compat, "get_settings", lambda: SimpleNamespace(
+        components={"telcovoice": component}))
+    config = SimpleNamespace(getoption=lambda option: False)
+
+    compat.pytest_collection_modifyitems(config, [item])
+
+    assert bool(added) is skipped
+    if skipped:
+        assert len(added) == 1
+        assert added[0].name == "skip"
+        assert "hardware_approved" in added[0].kwargs["reason"]
+
+
 def test_diagnostic_exchange_uses_shared_execution(monkeypatch):
     env = object()
     payload = '{"params":[{"name":"Device.Services.VoiceService.1.Enable"}]}'
@@ -1507,13 +1579,13 @@ def _cli_classify_write(output, rc, doc):
     if doc is not None:
         result = doc.get("Result", doc.get("result"))
         status = result.get("Status", result.get("status")) if isinstance(result, dict) else None
+        for key in ("error", "Error", "fault", "Fault"):
+            if key in doc:
+                return "hal_error", f"VL reply carries {key}: {doc[key]!r}"[:300]
         if isinstance(status, str):
             if status.lower() in _SUCCESS_STATUS:
                 return "supported", f"Result.Status={status}"
             return "hal_error", f"VL reported result status {status!r}"
-        for key in ("error", "Error", "fault", "Fault"):
-            if key in doc:
-                return "hal_error", f"VL reply carries {key}: {doc[key]!r}"[:300]
         action = doc.get("action", doc.get("Action"))
         if isinstance(action, str) and action.lower() == "setparametersresponse" and rc == 0:
             return "supported", f"action={action}"
@@ -1766,6 +1838,11 @@ def cli_probe_setters(args):
             verdicts[name] = verdict
             _cli_log(f"  [{index}/{len(names)}] {name}: HAL_ERROR (value encoding)")
             continue
+        if name in ACTION_PARAMETERS:
+            verdict.update(support="readable", detail="Action parameter requires an isolated trigger/cleanup fixture")
+            verdicts[name] = verdict
+            _cli_log(f"  [{index}/{len(names)}] {name}: skipped action parameter")
+            continue
         output, rc, doc = _cli_set_parameter(env, name, label, value, args.timeout)
         raw.append({"step": "write", "name": name, "value": value, "type": label, "rc": rc, "output": output})
         support, detail = _cli_classify_write(output, rc, doc)
@@ -2007,6 +2084,7 @@ def test_link_up_restores_every_parameter_after_failure(monkeypatch, cleanup_fai
     writes, reads = [], []
 
     def read(env, name, kind):
+        assert kind == "string"
         reads.append(name)
         return values[name.removeprefix(PREFIX)]
 
@@ -2027,7 +2105,7 @@ def test_link_up_restores_every_parameter_after_failure(monkeypatch, cleanup_fai
             assert original == values
             raise RuntimeError("body failure")
     assert [p["HalName"] for _, p in writes] == [PREFIX + leaf for leaf in values]
-    assert writes[-1] == (SET + "ULong", {"HalName": PREFIX + "X_RDK_Enable", "uValue": 1})
+    assert writes[-1] == (SET + "String", {"HalName": PREFIX + "X_RDK_Enable", "sValue": "1"})
     assert len(reads) == 8
 
 
@@ -3647,6 +3725,16 @@ def test_healthy_remote_without_config_skips(monkeypatch):
     monkeypatch.setattr(execution, "_UNRECOVERED", [])
     with pytest.raises(pytest.skip.Exception, match="Set RAFT_CONFIG"):
         core.prepare_raft_backend.__wrapped__(_guard_request(marked=True), lambda *args: None)
+
+
+if HOST_ONLY:
+    from inspect import signature as _signature
+
+    # Exclude DUT functions before pytest creates items: a skip marker alone
+    # would still expose raft_env to the shared backend-preparation hooks.
+    for _name, _test in tuple(globals().items()):
+        if _name.startswith("test_") and "raft_env" in _signature(_test).parameters:
+            _test.__test__ = False
 
 
 if __name__ == "__main__":

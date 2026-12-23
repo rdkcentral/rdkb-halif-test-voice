@@ -1454,7 +1454,9 @@ def pytest_collection_modifyitems(config, items):
     options = component.options
     for item in items:
         marker = item.get_closest_marker("component")
-        if marker is None or marker.args != ("telcovoice",):
+        if (marker is None or marker.args != ("telcovoice",)
+                or ("raft_env" not in item.fixturenames
+                    and item.get_closest_marker("raft") is None)):
             continue
         case = item.get_closest_marker("hal_case")
         api = case.kwargs.get("api") if case else None
