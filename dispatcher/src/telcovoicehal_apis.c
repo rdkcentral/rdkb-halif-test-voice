@@ -1,22 +1,3 @@
-/*
- * If not stated otherwise in this file or this component's LICENSE file the
- * following copyright and licenses apply:
- *
- * Copyright 2026 RDK Management
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 #define _POSIX_C_SOURCE 200809L
 #include "telcovoicehal_apis.h"
 #include <json_hal_client.h>
@@ -24,7 +5,7 @@
 /* Manager DML HAL layer (TelcoVoiceManager SDK): declares the in-process
  * list builders TelcoVoiceMgrHal_AddCallCtrl{OutMap,NumberingPlan}. Build
  * with -DTELCOVOICE_VL_WITH_DML and link -ltelcovoicemgr_hal (plus the ANSC
- * allocator it uses, -lccsp_common); see CMakeLists.txt. */
+ * allocator it uses, -lccsp_common); configure with --enable-dml. */
 #include <telcovoicemgr_dml_hal.h>
 #endif
 #include <pthread.h>
@@ -42,13 +23,6 @@ static const char *failure_reason = "unspecified JSON HAL failure";
 static pthread_mutex_t event_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned long event_count;
 static char last_event[2048];
-static const char *const apis =
-    "init initData terminate getParameters setParameters getSchema subscribeEvent "
-    "getEvents clearEvents firewallRuleData nullOutput delParam"
-#ifdef TELCOVOICE_VL_WITH_DML
-    " addCallCtrlOutMap addCallCtrlNumberingPlan setLinkUp"
-#endif
-    ;
 
 static int message(char *out, size_t cap, int status, const char *text)
 {
@@ -281,34 +255,17 @@ static int live_flag(json_object *args, const char *key, int *live)
  * allocated into the private list is released before answering.
  * Type names follow telcovoicemgr_dml_hal.h of the DUT SDK; the (void *)
  * casts keep this compiling for either the ANSC_HANDLE or typed prototype. */
-static int add_call_ctrl(const char *api, json_object *args, char *out, size_t cap)
+static int list_builder_args(json_object *args, int *service, int *instance, int *list)
 {
-    int live_service, live_instance, live_list, out_map;
-    ULONG instance = 0;
-    ANSC_HANDLE handle;
-    TELCOVOICEMGR_DML_VOICESERVICE service;
-    DML_CALLCONTROL_OUTGOINGMAP_LIST_T out_map_list;
-    DML_CALLCONTROL_NUMBERINGPLAN_LIST_T num_plan_list;
-    void *list;
+    return json_object_object_length(args) == 3 &&
+           live_flag(args, "service", service) &&
+           live_flag(args, "instance", instance) &&
+           live_flag(args, "list", list);
+}
+
+static int list_builder_result(ANSC_HANDLE handle, ULONG instance, char *out, size_t cap)
+{
     char text[96];
-    if (json_object_object_length(args) != 3 ||
-        !live_flag(args, "service", &live_service) ||
-        !live_flag(args, "instance", &live_instance) ||
-        !live_flag(args, "list", &live_list))
-        return message(out, cap, VL_INVALID_REQUEST, "error: invalid params array");
-    out_map = !strcmp(api, "addCallCtrlOutMap");
-    memset(&service, 0, sizeof service);
-    memset(&out_map_list, 0, sizeof out_map_list);
-    memset(&num_plan_list, 0, sizeof num_plan_list);
-    list = out_map ? (void *)&out_map_list : (void *)&num_plan_list;
-    if (out_map)
-        handle = TelcoVoiceMgrHal_AddCallCtrlOutMap(
-            live_service ? (void *)&service : NULL,
-            live_instance ? &instance : NULL, live_list ? list : NULL);
-    else
-        handle = TelcoVoiceMgrHal_AddCallCtrlNumberingPlan(
-            live_service ? (void *)&service : NULL,
-            live_instance ? &instance : NULL, live_list ? list : NULL);
     if (!handle)
         return message(out, cap, VL_HAL_ERROR,
                        "error: HAL operation failed\n"
@@ -320,240 +277,365 @@ static int add_call_ctrl(const char *api, json_object *args, char *out, size_t c
     return message(out, cap, VL_OK, text);
 }
 #endif
-static int dispatch(const char *api, json_object *args, char *out, size_t cap)
+/* API adapters own validation and semantics; only transport is shared. */
+static int invalid_fields(char *out, size_t cap)
 {
-    json_object *request = NULL, *reply = NULL, *params = NULL;
-    const char *expected = NULL;
-    const char *failure_stage = "initialization or API preparation";
-    char failure_text[512];
-    int status = VL_HAL_ERROR, writing = !strcmp(api, "setParameters");
-    size_t fields = (size_t)json_object_object_length(args);
-    failure_reason = "API preparation failed";
-    if (!strcmp(api, "getParameters") || writing) {
-        if (fields != 1 || !json_object_object_get_ex(args, "params", &params) ||
-            !valid_params(params, writing))
-            return message(out, cap, VL_INVALID_REQUEST, "error: invalid params array");
-        expected = writing ? "result" : "getParametersResponse";
-    } else if (!strcmp(api, "getSchema")) {
-        if (fields) goto invalid;
-        expected = "getSchemaResponse";
-    } else if (!strcmp(api, "subscribeEvent")) {
-        const char *name = string_field(args, "name");
-        const char *notification = string_field(args, "notificationType");
-        json_object *callback = NULL;
-        unsigned long instance;
-        int consumed = 0;
-        /* Optional "callback": only the string "ENABLE" is accepted; null or
-         * anything else mirrors TelcoVoiceMgrHal_EventSubscribe's NULL-callback
-         * rejection.  Invalid names / notification types are rejected here so
-         * the VL answers status -1 instead of the host skipping the case. */
-        if (json_object_object_get_ex(args, "callback", &callback)) {
-            const char *enable = string_field(args, "callback");
-            if (fields != 3 || !enable || strcmp(enable, "ENABLE")) goto invalid;
-        } else if (fields != 2) {
-            goto invalid;
-        }
-        if (!name || !notification ||
-            sscanf(name, "Device.Services.VoiceService.%lu.X_RDK_Firewall_Rule_Data%n",
-                   &instance, &consumed) != 1 || !instance || !consumed || name[consumed] ||
-            (strcmp(notification, "interval") && strcmp(notification, "onChange") &&
-             strcmp(notification, "onChangeSync") && strcmp(notification, "onChangeSyncTimeout")))
-            goto invalid;
-        if (!initialize()) goto failure;
-        if (json_hal_client_subscribe_event(record_event, name, notification) != RETURN_OK)
-            goto failure;
-        return message(out, cap, VL_OK,
-            "subscription submitted; vendor acknowledgement is not exposed by the client library");
-    } else if (!strcmp(api, "init")) {
-        if (fields) goto invalid;
-        if (!initialize()) goto failure;
-        return message(out, cap, VL_OK, "initialized: true");
-    } else if (!strcmp(api, "initData")) {
-        /* TelcoVoiceMgrHal_InitData(bStatus): {"status": true|false}. */
-        json_object *value;
-        int status;
-        if (fields != 1 || !json_object_object_get_ex(args, "status", &value) ||
-            !json_object_is_type(value, json_type_boolean))
-            goto invalid;
-        status = json_object_get_boolean(value);
-        if (!initialize()) goto failure;
-        if (!status && !write_hal_init(0, 0)) goto failure;
-        return message(out, cap, VL_OK,
-                       status ? "initialized: true\nhalInit: true"
-                              : "initialized: true\nhalInit: false");
-    } else if (!strcmp(api, "terminate")) {
-        if (fields) goto invalid;
-        telcovoicehal_shutdown();
-        return message(out, cap, VL_OK, "initialized: false");
-    } else if (!strcmp(api, "firewallRuleData")) {
-        /* eventcb_FirewallRuleData(msg, len): {"msg": string|null, "len": int}.
-         * Drives the VL's registered json-hal event callback directly so the
-         * NULL / malformed-message contract can be exercised without a
-         * vendor-triggered X_RDK_Firewall_Rule_Data notification. */
-        json_object *msg_value, *len_value;
-        const char *msg = NULL;
-        char snapshot[2200];
-        int len;
-        if (fields != 2 || !json_object_object_get_ex(args, "msg", &msg_value) ||
-            !json_object_object_get_ex(args, "len", &len_value) ||
-            !json_object_is_type(len_value, json_type_int))
-            goto invalid;
-        if (!json_object_is_type(msg_value, json_type_null)) {
-            msg = string_field(args, "msg");
-            if (!msg) goto invalid;
-        }
-        len = json_object_get_int(len_value);
-        /* Never read past the supplied message, whatever length was claimed. */
-        if (msg && len > 0 && (size_t)len > strlen(msg)) len = (int)strlen(msg);
-        record_event(msg, len);
-        pthread_mutex_lock(&event_lock);
-        snprintf(snapshot, sizeof(snapshot), "events: %lu\nlast_msg: %s",
-                 event_count, last_event);
-        pthread_mutex_unlock(&event_lock);
-        return message(out, cap, VL_OK, snapshot);
-    } else if (!strcmp(api, "nullOutput")) {
-        /* Output-pointer contract of the legacy readers:
-         *   TelcoVoiceHal_GetSingleParameter(name, NULL)
-         *   TelcoVoiceHal_GetLineStats / GetCallLogStats(name, NULL)
-         *   TelcoVoiceMgrHal_GetPhyInterface(vsIndex, NULL)
-         * Each rejects a NULL result sink before it talks to the json-hal
-         * server.  {"api": "getParameters", "params": [...]} or
-         * {"api": "getSchema"} names the read whose sink is NULL: the inner
-         * request is validated exactly like the real operation (so malformed
-         * inputs still answer "invalid params array" / "invalid or unknown API
-         * fields"), and a well-formed one is answered with the HAL failure
-         * contract without initialising the client or contacting the vendor
-         * HAL — the same path the wrapper takes when its output pointer is
-         * NULL. */
-        const char *inner = string_field(args, "api");
-        if (!inner) goto invalid;
-        if (!strcmp(inner, "getParameters")) {
-            if (fields != 2 || !json_object_object_get_ex(args, "params", &params) ||
-                !valid_params(params, 0))
-                return message(out, cap, VL_INVALID_REQUEST, "error: invalid params array");
-        } else if (!strcmp(inner, "getSchema")) {
-            if (fields != 1) goto invalid;
-        } else {
-            goto invalid;
-        }
-        return message(out, cap, VL_HAL_ERROR,
-                       "error: HAL operation failed\n"
-                       "reason: NULL output pointer rejected before the json-hal exchange");
-    } else if (!strcmp(api, "delParam")) {
-        /* TelcoVoiceMgrHal_DelParam(param_name): {"name": <string|null>}.
-         * The json-hal protocol served by the vendor has no delete action
-         * (the schema lists get/set/subscribe only), so the wrapper's
-         * contract is reproduced as far as it can be verified: a NULL,
-         * empty, overlong or non-Device.Services. name is rejected before any
-         * exchange; any other name is probed with getParameters so an
-         * unknown object answers the HAL failure contract because it does
-         * not exist, and an existing object answers it because no delete can
-         * be issued -- it is never modified. */
-        json_object *name_value, *probe, *entry;
-        const char *name = NULL;
-        if (fields != 1 || !json_object_object_get_ex(args, "name", &name_value)) goto invalid;
-        if (!json_object_is_type(name_value, json_type_null)) name = string_field(args, "name");
-        if (!name || !*name || strlen(name) >= 256 || strncmp(name, "Device.Services.", 16))
-            return message(out, cap, VL_INVALID_REQUEST, "error: invalid params array");
-        probe = json_object_new_array();
-        entry = json_object_new_object();
-        if (!probe || !entry) {
-            if (probe) json_object_put(probe);
-            if (entry) json_object_put(entry);
-            return message(out, cap, VL_HAL_ERROR, "error: allocation failed");
-        }
-        json_object_object_add(entry, "name", json_object_new_string(name));
-        json_object_array_add(probe, entry);
-        if (!initialize() ||
-            !(request = json_hal_client_get_request_header("getParameters"))) {
-            json_object_put(probe);
-            goto failure;
-        }
-        json_object_object_add(request, "params", probe);
-        if (!exchange(request, "getParametersResponse", &reply, 0))
-            status = message(out, cap, VL_HAL_ERROR,
-                             "error: HAL operation failed\n"
-                             "reason: object not found by the json-hal getParameters probe");
-        else
-            status = message(out, cap, VL_HAL_ERROR,
-                             "error: HAL operation failed\n"
-                             "reason: json-hal exposes no delete action; the existing "
-                             "object was left untouched");
-        goto done;
-#ifdef TELCOVOICE_VL_WITH_DML
-    } else if (!strcmp(api, "setLinkUp")) {
-        json_object *index, *value;
-        const char *keys[] = {"dns_server_address", "ipAddrFamily", "wanIpAddress"};
-        const char *strings[3] = {NULL, NULL, NULL};
-        int has_null = 0;
-        int64_t number;
-        if (fields != 4 ||
-            !json_object_object_get_ex(args, "uVsIndex", &index) ||
-            !json_object_is_type(index, json_type_int)) goto invalid;
-        number = json_object_get_int64(index);
-        if (number < 0 || (uint64_t)number > ULONG_MAX) goto invalid;
-        for (size_t i = 0; i < 3; ++i) {
-            if (!json_object_object_get_ex(args, keys[i], &value)) goto invalid;
-            if (!value || json_object_is_type(value, json_type_null)) {
-                has_null = 1;
-            } else if (!(strings[i] = string_field(args, keys[i]))) {
-                goto invalid;
-            }
-        }
-        /* The SDK rejects NULL arguments before using the JSON HAL client. */
-        if (!has_null && !initialize()) goto failure;
-        if (TelcoVoiceMgrHal_SetLinkUp((ULONG)number, (char *)strings[0],
-                                      (char *)strings[1], (char *)strings[2])
-            != ANSC_STATUS_SUCCESS)
-            return message(out, cap, VL_HAL_ERROR, "error: HAL operation failed");
-        return message(out, cap, VL_OK, "SetLinkUp completed");
-    } else if (!strcmp(api, "addCallCtrlOutMap") ||
-               !strcmp(api, "addCallCtrlNumberingPlan")) {
-        return add_call_ctrl(api, args, out, cap);
-#endif
-    } else if (!strcmp(api, "getEvents") || !strcmp(api, "clearEvents")) {
-        char snapshot[2200];
-        if (fields) goto invalid;
-        pthread_mutex_lock(&event_lock);
-        if (!strcmp(api, "clearEvents")) { event_count = 0; last_event[0] = 0; }
-        snprintf(snapshot, sizeof(snapshot), "events: %lu\nlast_msg: %s",
-                 event_count, last_event);
-        pthread_mutex_unlock(&event_lock);
-        return message(out, cap, VL_OK, snapshot);
-    } else return message(out, cap, VL_INVALID_REQUEST,
-                          "error: unknown API; use --list-apis");
-    if (!initialize()) goto failure;
-    failure_stage = "request creation";
+    return message(out, cap, VL_INVALID_REQUEST, "error: invalid or unknown API fields");
+}
+
+static int hal_failure(char *out, size_t cap, const char *stage)
+{
+    char text[512];
+    snprintf(text, sizeof text,
+             "error: JSON HAL initialization, transport, or vendor result failure\n"
+             "stage: %s\nreason: %s", stage, failure_reason);
+    return message(out, cap, VL_HAL_ERROR, text);
+}
+
+/* The caller owns *reply even when the exchange fails. */
+static int request_reply(const char *api, const char *expected, json_object *params,
+                         json_object **reply, char *out, size_t cap)
+{
+    json_object *request;
+    int ok;
+    *reply = NULL;
+    if (!initialize())
+        return hal_failure(out, cap, "initialization or API preparation");
     failure_reason = "JSON HAL request header creation failed";
     request = json_hal_client_get_request_header(api);
-    if (!request) goto failure;
+    if (!request) return hal_failure(out, cap, "request creation");
     if (params) json_object_object_add(request, "params", json_object_get(params));
-    failure_stage = "request exchange";
-    if (!exchange(request, expected, &reply, 0)) goto failure;
-    if (!strcmp(api, "getSchema")) {
-        json_object *info;
-        const char *path;
+    ok = exchange(request, expected, reply, 0);
+    json_object_put(request);
+    return ok ? VL_OK : hal_failure(out, cap, "request exchange");
+}
+
+static int call_getParameters(json_object *args, char *out, size_t cap)
+{
+    json_object *params, *reply = NULL;
+    int rc;
+    if (json_object_object_length(args) != 1 ||
+        !json_object_object_get_ex(args, "params", &params) || !valid_params(params, 0))
+        return message(out, cap, VL_INVALID_REQUEST, "error: invalid params array");
+    rc = request_reply("getParameters", "getParametersResponse", params, &reply, out, cap);
+    if (rc == VL_OK)
+        rc = message(out, cap, VL_OK,
+                     json_object_to_json_string_ext(reply, JSON_C_TO_STRING_PLAIN));
+    if (reply) json_object_put(reply);
+    return rc;
+}
+
+static int call_setParameters(json_object *args, char *out, size_t cap)
+{
+    json_object *params, *reply = NULL;
+    int rc;
+    if (json_object_object_length(args) != 1 ||
+        !json_object_object_get_ex(args, "params", &params) || !valid_params(params, 1))
+        return message(out, cap, VL_INVALID_REQUEST, "error: invalid params array");
+    rc = request_reply("setParameters", "result", params, &reply, out, cap);
+    if (rc == VL_OK)
+        rc = message(out, cap, VL_OK,
+                     json_object_to_json_string_ext(reply, JSON_C_TO_STRING_PLAIN));
+    if (reply) json_object_put(reply);
+    return rc;
+}
+
+static int call_getSchema(json_object *args, char *out, size_t cap)
+{
+    json_object *reply = NULL, *info;
+    const char *path;
+    int rc;
+    if (json_object_object_length(args)) return invalid_fields(out, cap);
+    rc = request_reply("getSchema", "getSchemaResponse", NULL, &reply, out, cap);
+    if (rc == VL_OK) {
         if (!json_object_object_get_ex(reply, "SchemaInfo", &info) ||
             !(path = string_field(info, "FilePath")) ||
-            strcmp(path, config.hal_schema_path)) {
-            message(out, cap, VL_HAL_ERROR, "error: schema path differs from local configuration");
-            goto done;
-        }
+            strcmp(path, config.hal_schema_path))
+            rc = message(out, cap, VL_HAL_ERROR,
+                         "error: schema path differs from local configuration");
+        else
+            rc = message(out, cap, VL_OK,
+                         json_object_to_json_string_ext(reply, JSON_C_TO_STRING_PLAIN));
     }
-    status = message(out, cap, VL_OK,
-                     json_object_to_json_string_ext(reply, JSON_C_TO_STRING_PLAIN));
-    goto done;
-invalid:
-    return message(out, cap, VL_INVALID_REQUEST, "error: invalid or unknown API fields");
-failure:
-    snprintf(failure_text, sizeof failure_text,
-             "error: JSON HAL initialization, transport, or vendor result failure\n"
-             "stage: %s\nreason: %s", failure_stage, failure_reason);
-    status = message(out, cap, VL_HAL_ERROR, failure_text);
-done:
-    if (request) json_object_put(request);
     if (reply) json_object_put(reply);
-    return status;
+    return rc;
+}
+
+static int call_subscribeEvent(json_object *args, char *out, size_t cap)
+{
+    const char *name = string_field(args, "name");
+    const char *notification = string_field(args, "notificationType");
+    json_object *callback = NULL;
+    size_t fields = (size_t)json_object_object_length(args);
+    unsigned long instance;
+    int consumed = 0;
+    /* NULL callbacks are rejected before any client initialization. */
+    if (json_object_object_get_ex(args, "callback", &callback)) {
+        const char *enable = string_field(args, "callback");
+        if (fields != 3 || !enable || strcmp(enable, "ENABLE"))
+            return invalid_fields(out, cap);
+    } else if (fields != 2) {
+        return invalid_fields(out, cap);
+    }
+    if (!name || !notification ||
+        sscanf(name, "Device.Services.VoiceService.%lu.X_RDK_Firewall_Rule_Data%n",
+               &instance, &consumed) != 1 || !instance || !consumed || name[consumed] ||
+        (strcmp(notification, "interval") && strcmp(notification, "onChange") &&
+         strcmp(notification, "onChangeSync") && strcmp(notification, "onChangeSyncTimeout")))
+        return invalid_fields(out, cap);
+    if (!initialize()) return hal_failure(out, cap, "initialization or API preparation");
+    failure_reason = "JSON HAL event subscription submission failed";
+    if (json_hal_client_subscribe_event(record_event, name, notification) != RETURN_OK)
+        return hal_failure(out, cap, "event subscription");
+    return message(out, cap, VL_OK,
+        "subscription submitted; vendor acknowledgement is not exposed by the client library");
+}
+
+static int call_init(json_object *args, char *out, size_t cap)
+{
+    if (json_object_object_length(args)) return invalid_fields(out, cap);
+    if (!initialize()) return hal_failure(out, cap, "initialization or API preparation");
+    return message(out, cap, VL_OK, "initialized: true");
+}
+
+static int call_initData(json_object *args, char *out, size_t cap)
+{
+    json_object *value;
+    int status;
+    if (json_object_object_length(args) != 1 ||
+        !json_object_object_get_ex(args, "status", &value) ||
+        !json_object_is_type(value, json_type_boolean))
+        return invalid_fields(out, cap);
+    status = json_object_get_boolean(value);
+    if (!initialize()) return hal_failure(out, cap, "initialization or API preparation");
+    /* Always write both states, even when initialize() uses its ready cache. */
+    failure_reason = "VoiceHalInit request creation failed";
+    if (!write_hal_init(status, 0))
+        return hal_failure(out, cap, "initialization state write");
+    return message(out, cap, VL_OK,
+                   status ? "initialized: true\nhalInit: true"
+                          : "initialized: true\nhalInit: false");
+}
+
+static int call_terminate(json_object *args, char *out, size_t cap)
+{
+    if (json_object_object_length(args)) return invalid_fields(out, cap);
+    telcovoicehal_shutdown();
+    return message(out, cap, VL_OK, "initialized: false");
+}
+
+static int event_snapshot(char *out, size_t cap, int clear)
+{
+    char snapshot[2200];
+    pthread_mutex_lock(&event_lock);
+    if (clear) { event_count = 0; last_event[0] = 0; }
+    snprintf(snapshot, sizeof(snapshot), "events: %lu\nlast_msg: %s",
+             event_count, last_event);
+    pthread_mutex_unlock(&event_lock);
+    return message(out, cap, VL_OK, snapshot);
+}
+
+static int call_getEvents(json_object *args, char *out, size_t cap)
+{
+    if (json_object_object_length(args)) return invalid_fields(out, cap);
+    return event_snapshot(out, cap, 0);
+}
+
+static int call_clearEvents(json_object *args, char *out, size_t cap)
+{
+    if (json_object_object_length(args)) return invalid_fields(out, cap);
+    return event_snapshot(out, cap, 1);
+}
+
+static int call_firewallRuleData(json_object *args, char *out, size_t cap)
+{
+    /* Local callback harness, not a vendor-generated notification. */
+    json_object *msg_value, *len_value;
+    const char *msg = NULL;
+    int len;
+    if (json_object_object_length(args) != 2 ||
+        !json_object_object_get_ex(args, "msg", &msg_value) ||
+        !json_object_object_get_ex(args, "len", &len_value) ||
+        !json_object_is_type(len_value, json_type_int))
+        return invalid_fields(out, cap);
+    if (!json_object_is_type(msg_value, json_type_null)) {
+        msg = string_field(args, "msg");
+        if (!msg) return invalid_fields(out, cap);
+    }
+    len = json_object_get_int(len_value);
+    /* Never read past the supplied message, whatever length was claimed. */
+    if (msg && len > 0 && (size_t)len > strlen(msg)) len = (int)strlen(msg);
+    record_event(msg, len);
+    return event_snapshot(out, cap, 0);
+}
+
+static int call_nullOutput(json_object *args, char *out, size_t cap)
+{
+    /* Legacy NULL-output contract harness: validate the inner reader, then
+     * reject without initializing or contacting the vendor HAL. */
+    const char *inner = string_field(args, "api");
+    json_object *params;
+    size_t fields = (size_t)json_object_object_length(args);
+    if (!inner) return invalid_fields(out, cap);
+    if (!strcmp(inner, "getParameters")) {
+        if (fields != 2 || !json_object_object_get_ex(args, "params", &params) ||
+            !valid_params(params, 0))
+            return message(out, cap, VL_INVALID_REQUEST, "error: invalid params array");
+    } else if (!strcmp(inner, "getSchema")) {
+        if (fields != 1) return invalid_fields(out, cap);
+    } else {
+        return invalid_fields(out, cap);
+    }
+    return message(out, cap, VL_HAL_ERROR,
+                   "error: HAL operation failed\n"
+                   "reason: NULL output pointer rejected before the json-hal exchange");
+}
+
+static int call_delParam(json_object *args, char *out, size_t cap)
+{
+    /* There is no json-hal delete action. Probe only; never mutate the object. */
+    json_object *name_value, *probe, *entry, *reply = NULL;
+    const char *name = NULL;
+    int rc;
+    if (json_object_object_length(args) != 1 ||
+        !json_object_object_get_ex(args, "name", &name_value))
+        return invalid_fields(out, cap);
+    if (!json_object_is_type(name_value, json_type_null)) name = string_field(args, "name");
+    if (!name || !*name || strlen(name) >= 256 || strncmp(name, "Device.Services.", 16))
+        return message(out, cap, VL_INVALID_REQUEST, "error: invalid params array");
+    probe = json_object_new_array();
+    entry = json_object_new_object();
+    if (!probe || !entry) {
+        if (probe) json_object_put(probe);
+        if (entry) json_object_put(entry);
+        return message(out, cap, VL_HAL_ERROR, "error: allocation failed");
+    }
+    json_object_object_add(entry, "name", json_object_new_string(name));
+    json_object_array_add(probe, entry);
+    rc = request_reply("getParameters", "getParametersResponse", probe, &reply, out, cap);
+    json_object_put(probe);
+    if (rc == VL_OK)
+        rc = message(out, cap, VL_HAL_ERROR,
+                     "error: HAL operation failed\n"
+                     "reason: json-hal exposes no delete action; the existing "
+                     "object was left untouched");
+    /* Preserve transport/vendor failure evidence rather than claiming that
+     * any unsuccessful probe conclusively proves the object is absent. */
+    if (reply) json_object_put(reply);
+    return rc;
+}
+
+#ifdef TELCOVOICE_VL_WITH_DML
+static int call_setLinkUp(json_object *args, char *out, size_t cap)
+{
+    json_object *index, *value;
+    const char *keys[] = {"dns_server_address", "ipAddrFamily", "wanIpAddress"};
+    const char *strings[3] = {NULL, NULL, NULL};
+    int has_null = 0;
+    int64_t number;
+    if (json_object_object_length(args) != 4 ||
+        !json_object_object_get_ex(args, "uVsIndex", &index) ||
+        !json_object_is_type(index, json_type_int)) return invalid_fields(out, cap);
+    number = json_object_get_int64(index);
+    if (number < 0 || (uint64_t)number > ULONG_MAX) return invalid_fields(out, cap);
+    for (size_t i = 0; i < 3; ++i) {
+        if (!json_object_object_get_ex(args, keys[i], &value)) return invalid_fields(out, cap);
+        if (!value || json_object_is_type(value, json_type_null))
+            has_null = 1;
+        else if (!(strings[i] = string_field(args, keys[i])))
+            return invalid_fields(out, cap);
+    }
+    /* The SDK rejects NULL arguments before using the JSON HAL client. */
+    if (!has_null && !initialize())
+        return hal_failure(out, cap, "initialization or API preparation");
+    if (TelcoVoiceMgrHal_SetLinkUp((ULONG)number, (char *)strings[0],
+                                  (char *)strings[1], (char *)strings[2])
+        != ANSC_STATUS_SUCCESS)
+        return message(out, cap, VL_HAL_ERROR, "error: HAL operation failed");
+    return message(out, cap, VL_OK, "SetLinkUp completed");
+}
+
+static int call_addCallCtrlOutMap(json_object *args, char *out, size_t cap)
+{
+    int live_service, live_instance, live_list;
+    ULONG instance = 0;
+    ANSC_HANDLE handle;
+    TELCOVOICEMGR_DML_VOICESERVICE service;
+    DML_CALLCONTROL_OUTGOINGMAP_LIST_T list;
+    if (!list_builder_args(args, &live_service, &live_instance, &live_list))
+        return message(out, cap, VL_INVALID_REQUEST, "error: invalid params array");
+    memset(&service, 0, sizeof service);
+    memset(&list, 0, sizeof list);
+    handle = TelcoVoiceMgrHal_AddCallCtrlOutMap(
+        live_service ? (void *)&service : NULL,
+        live_instance ? &instance : NULL, live_list ? (void *)&list : NULL);
+    return list_builder_result(handle, instance, out, cap);
+}
+
+static int call_addCallCtrlNumberingPlan(json_object *args, char *out, size_t cap)
+{
+    int live_service, live_instance, live_list;
+    ULONG instance = 0;
+    ANSC_HANDLE handle;
+    TELCOVOICEMGR_DML_VOICESERVICE service;
+    DML_CALLCONTROL_NUMBERINGPLAN_LIST_T list;
+    if (!list_builder_args(args, &live_service, &live_instance, &live_list))
+        return message(out, cap, VL_INVALID_REQUEST, "error: invalid params array");
+    memset(&service, 0, sizeof service);
+    memset(&list, 0, sizeof list);
+    handle = TelcoVoiceMgrHal_AddCallCtrlNumberingPlan(
+        live_service ? (void *)&service : NULL,
+        live_instance ? &instance : NULL, live_list ? (void *)&list : NULL);
+    return list_builder_result(handle, instance, out, cap);
+}
+#endif
+
+/* One registry drives both routing and --list-apis, as in the EthSW adapter. */
+struct api_entry {
+    const char *name;
+    int (*call)(json_object *, char *, size_t);
+};
+static const struct api_entry api_entries[] = {
+    {"init", call_init},
+    {"initData", call_initData},
+    {"terminate", call_terminate},
+    {"getParameters", call_getParameters},
+    {"setParameters", call_setParameters},
+    {"getSchema", call_getSchema},
+    {"subscribeEvent", call_subscribeEvent},
+    {"getEvents", call_getEvents},
+    {"clearEvents", call_clearEvents},
+    {"firewallRuleData", call_firewallRuleData},
+    {"nullOutput", call_nullOutput},
+    {"delParam", call_delParam},
+#ifdef TELCOVOICE_VL_WITH_DML
+    {"addCallCtrlOutMap", call_addCallCtrlOutMap},
+    {"addCallCtrlNumberingPlan", call_addCallCtrlNumberingPlan},
+    {"setLinkUp", call_setLinkUp},
+#endif
+};
+
+static int list_apis(char *out, size_t cap)
+{
+    char names[512];
+    size_t used = 0;
+    for (size_t i = 0; i < sizeof api_entries / sizeof api_entries[0]; ++i) {
+        int n = snprintf(names + used, sizeof names - used, "%s%s",
+                         i ? " " : "", api_entries[i].name);
+        if (n < 0 || (size_t)n >= sizeof names - used)
+            return message(out, cap, VL_HAL_ERROR, "error: API list too large");
+        used += (size_t)n;
+    }
+    return message(out, cap, VL_OK, names);
+}
+
+static int dispatch(const char *api, json_object *args, char *out, size_t cap)
+{
+    failure_reason = "API preparation failed";
+    for (size_t i = 0; i < sizeof api_entries / sizeof api_entries[0]; ++i)
+        if (!strcmp(api, api_entries[i].name))
+            return api_entries[i].call(args, out, cap);
+    return message(out, cap, VL_INVALID_REQUEST, "error: unknown API; use --list-apis");
 }
 int telcovoicehal_dispatch_json(char *request, char *out, size_t cap)
 {
@@ -592,7 +674,7 @@ int telcovoicehal_dispatch_command(char *command, char *out, size_t cap)
     if (!command) return message(out, cap, VL_INVALID_REQUEST, "error: missing command");
     token = strtok_r(command, " \t\r\n", &save);
     if (token && !strcmp(token, "--list-apis") && !strtok_r(NULL, " \t\r\n", &save))
-        return message(out, cap, VL_OK, apis);
+        return list_apis(out, cap);
     if (token && !strncmp(token, "--api=", 6)) api = token + 6;
     else if (token && !strcmp(token, "--api")) api = strtok_r(NULL, " \t\r\n", &save);
     if (!api || strtok_r(NULL, " \t\r\n", &save))
@@ -604,3 +686,4 @@ int telcovoicehal_dispatch_command(char *command, char *out, size_t cap)
     json_object_put(args);
     return rc;
 }
+
