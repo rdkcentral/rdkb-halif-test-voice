@@ -15,7 +15,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 AC_PREREQ([2.69])
 AC_INIT([rdkb-halif-test-telcovoice], [1.0])
 AC_CONFIG_SRCDIR([dispatcher/src/telcovoicehal_apis.c])
@@ -45,8 +44,8 @@ AC_ARG_VAR([TELCOVOICE_DML_HAL_INCLUDE_DIR], [directory containing telcovoicemgr
 AC_ARG_VAR([TELCOVOICE_DML_HAL_LIBRARY], [TelcoVoiceManager HAL library file])
 AC_ARG_VAR([TELCOVOICE_CCSP_COMMON_LIBRARY], [CCSP common library file])
 AC_ARG_ENABLE([dml],
-    [AS_HELP_STRING([--enable-dml], [enable TelcoVoiceManager DML APIs (default: no)])],
-    [], [enable_dml=no])
+    [AS_HELP_STRING([--disable-dml], [omit TelcoVoiceManager DML APIs (enabled by default)])],
+    [], [enable_dml=yes])
 AS_CASE([$enable_dml], [yes|no], [],
     [AC_MSG_ERROR([--enable-dml accepts only yes or no])])
 
