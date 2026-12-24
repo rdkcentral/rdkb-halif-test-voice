@@ -324,6 +324,86 @@ static int call_terminate(json_object *args, char *out, size_t cap)
     return message(out, cap, VL_OK, "initialized: false");
 }
 
+static int read_reply_failure(char *out, size_t cap, const char *name,
+                              const char *reason)
+{
+    char text[640];
+    /* Returned values may be sensitive; report names and reasons only. */
+    snprintf(text, sizeof text,
+             "error: incomplete or invalid getParameters response\n"
+             "requested: %.255s\nreason: %s", name, reason);
+    return message(out, cap, VL_HAL_ERROR, text);
+}
+
+static int reply_has_fault(json_object *entry)
+{
+    json_object *value;
+    return json_object_object_get_ex(entry, "error", &value) ||
+           json_object_object_get_ex(entry, "Error", &value) ||
+           json_object_object_get_ex(entry, "fault", &value) ||
+           json_object_object_get_ex(entry, "Fault", &value);
+}
+
+static int validate_get_reply(json_object *requested, json_object *reply,
+                              char *out, size_t cap)
+{
+    json_object *params, *value;
+    size_t i, j, count, requests = json_object_array_length(requested);
+    const char *first = string_field(json_object_array_get_idx(requested, 0), "name");
+    if (!reply || !json_object_is_type(reply, json_type_object))
+        return read_reply_failure(out, cap, first, "reply is not an object");
+    if (reply_has_fault(reply))
+        return read_reply_failure(out, cap, first, "HAL reply carries an explicit fault");
+    if (!json_object_object_get_ex(reply, "params", &params) ||
+        !params || !json_object_is_type(params, json_type_array))
+        return read_reply_failure(out, cap, first, "params is missing or is not an array");
+    count = json_object_array_length(params);
+    for (i = 0; i < count; ++i) {
+        json_object *entry = json_object_array_get_idx(params, i);
+        const char *name;
+        int matched = 0;
+        if (!entry || !json_object_is_type(entry, json_type_object) ||
+            !(name = string_field(entry, "name")) || !*name)
+            return read_reply_failure(out, cap, first, "parameter entry has no valid name");
+        for (j = 0; j < requests; ++j) {
+            const char *query = string_field(json_object_array_get_idx(requested, j), "name");
+            size_t length = strlen(query);
+            if (!strcmp(query, name) ||
+                (query[length - 1] == '.' && !strncmp(query, name, length))) {
+                matched = 1;
+                break;
+            }
+        }
+        if (!matched)
+            return read_reply_failure(out, cap, first, "reply contains an unrequested name");
+        for (j = 0; j < i; ++j)
+            if (!strcmp(name, string_field(json_object_array_get_idx(params, j), "name")))
+                return read_reply_failure(out, cap, name, "duplicate parameter entry");
+        if (reply_has_fault(entry))
+            return read_reply_failure(out, cap, name, "parameter carries an explicit fault");
+        if (!json_object_object_get_ex(entry, "value", &value) || !value ||
+            !(json_object_is_type(value, json_type_boolean) ||
+              json_object_is_type(value, json_type_int) ||
+              json_object_is_type(value, json_type_double) ||
+              json_object_is_type(value, json_type_string)))
+            return read_reply_failure(out, cap, name, "parameter has no non-null scalar value");
+    }
+    for (i = 0; i < requests; ++i) {
+        const char *name = string_field(json_object_array_get_idx(requested, i), "name");
+        int found = 0;
+        /* Trailing-dot subtree queries may be empty; exact leaves may not. */
+        if (name[strlen(name) - 1] == '.') continue;
+        for (j = 0; j < count; ++j)
+            if (!strcmp(name, string_field(json_object_array_get_idx(params, j), "name"))) {
+                found = 1;
+                break;
+            }
+        if (!found)
+            return read_reply_failure(out, cap, name, "requested parameter absent from HAL response");
+    }
+    return VL_OK;
+}
+
 static int call_getParameters(json_object *args, char *out, size_t cap)
 {
     json_object *params, *reply = NULL;
@@ -332,6 +412,8 @@ static int call_getParameters(json_object *args, char *out, size_t cap)
         !json_object_object_get_ex(args, "params", &params) || !valid_params(params, 0))
         return message(out, cap, VL_INVALID_REQUEST, "error: invalid params array");
     rc = request_reply("getParameters", "getParametersResponse", params, &reply, out, cap);
+    if (rc == VL_OK)
+        rc = validate_get_reply(params, reply, out, cap);
     if (rc == VL_OK)
         rc = message(out, cap, VL_OK,
                      json_object_to_json_string_ext(reply, JSON_C_TO_STRING_PLAIN));
