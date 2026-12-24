@@ -512,6 +512,13 @@ static int list_builder_args(json_object *args, int *service, int *instance, int
            live_flag(args, "instance", instance) && live_flag(args, "list", list);
 }
 
+static int reject_null_list_builder(char *out, size_t cap)
+{
+    return message(out, cap, VL_INVALID_REQUEST,
+                   "error: dispatcher rejected NULL argument\n"
+                   "reason: native API not called");
+}
+
 static int list_builder_result(ANSC_HANDLE handle, ULONG instance, char *out, size_t cap)
 {
     char text[96];
@@ -534,6 +541,8 @@ static int call_addCallCtrlOutMap(json_object *args, char *out, size_t cap)
     DML_CALLCONTROL_OUTGOINGMAP_LIST_T list;
     if (!list_builder_args(args, &live_service, &live_instance, &live_list))
         return message(out, cap, VL_INVALID_REQUEST, "error: invalid params array");
+    if (!live_service || !live_instance || !live_list)
+        return reject_null_list_builder(out, cap);
     memset(&service, 0, sizeof service);
     memset(&list, 0, sizeof list);
     handle = TelcoVoiceMgrHal_AddCallCtrlOutMap(
@@ -551,6 +560,8 @@ static int call_addCallCtrlNumberingPlan(json_object *args, char *out, size_t ca
     DML_CALLCONTROL_NUMBERINGPLAN_LIST_T list;
     if (!list_builder_args(args, &live_service, &live_instance, &live_list))
         return message(out, cap, VL_INVALID_REQUEST, "error: invalid params array");
+    if (!live_service || !live_instance || !live_list)
+        return reject_null_list_builder(out, cap);
     memset(&service, 0, sizeof service);
     memset(&list, 0, sizeof list);
     handle = TelcoVoiceMgrHal_AddCallCtrlNumberingPlan(
@@ -684,3 +695,4 @@ int telcovoicehal_dispatch_command(char *command, char *out, size_t cap)
     json_object_put(args);
     return rc;
 }
+
