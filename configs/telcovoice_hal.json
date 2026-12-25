@@ -1,112 +1,36 @@
 {
   "profile_name": "telcovoice_l1",
   "schema_required": true,
-  "_note": "API-specific fixtures only. GET and typed SET parameter inventories are generated from the HAL JSON schema, not maintained here. Configure RAFT_CONFIG to read hal_schema_path from the device manager configuration, or TELCOVOICE_HAL_SCHEMA for a host schema copy. Supported and optional entries are valid for their declared action; live support reports do not override schema classifications. Unrepresentable types and unresolved schema references remain excluded with warnings. Generic SET examples and malformed-input fixtures remain explicit; schema membership is not hardware write approval. Write safety remains in Python.",
-  "TelcoVoiceMgrHal_SetParam": {
-    "columns": ["pName", "pType", "pValue"],
-    "valid": {"cases": [
-      {"Case_ID":1,"parameters":{"pName":"Device.Services.VoiceService.1.X_RDK_DisableLoopCurrentUntilRegistered","pType":0,"pValue":"true"}},
-      {"Case_ID":4,"parameters":{"pName":"Device.Services.VoiceService.1.X_RDK_BoundIfName","pType":3,"pValue":"Any_WAN"}}
-    ]},
-    "invalid": {"cases": [
-      {"Case_ID":4,"parameters":{"pName":"Device.Services.VoiceService.1.Alias","pType":999,"pValue":"TEST"}},
-      {"Case_ID":5,"parameters":{"pName":"Device.Services.VoiceService.1.Alias","pType":3,"pValue":null}},
-      {"Case_ID":6,"parameters":{"pName":"Device.Services.VoiceService.1.Alias","pType":0,"pValue":"TEST"}}
-    ]}
-  },
-  "TelcoVoiceMgrHal_SetParamBool": {
-    "columns":["HalName","bValue"],
-    "valid":{"cases":[]},"invalid":{"cases":[]}
-  },
-  "TelcoVoiceMgrHal_SetParamInt": {
-    "columns":["HalName","iValue"],
-    "valid":{"cases":[]},"invalid":{"cases":[]}
-  },
-  "TelcoVoiceMgrHal_SetParamULong": {
-    "columns":["HalName","uValue"],
-    "valid":{"cases":[]},"invalid":{"cases":[]}
-  },
-  "TelcoVoiceMgrHal_SetParamString": {
-    "columns":["HalName","sValue"],
-    "valid":{"cases":[]},"invalid":{"cases":[]}
-  },
-  "TelcoVoiceHal_GetSingleParameter": {
-    "columns":["name","type","value"],
-    "valid":{"cases":[]},
-    "invalid":{"cases":[
-      {"Case_ID":1,"parameters":{"name":"Alias","type":null,"value":null}},
-      {"Case_ID":2,"parameters":{"name":"Unknown.Parameter","type":null,"value":null}},
-      {"Case_ID":3,"parameters":{"name":"CallControl.NumberingPlan.999999.Alias","type":null,"value":null}}
-    ]}
-  },
+  "_note": "API-specific valid scenarios only. Empty API sections are constructed by initialize_profile_sections in configs/telcovoice_settings.py. Fixed negative fixtures are defined in tests/L1/telcovoice/test_telcovoice_l1.py. Getter, generic/typed setter, call-log/statistics and subscription valid inputs are generated from the HAL schema. Raw JSON action scenarios are explicit but their parameter targets are schema-derived. Configure RAFT_CONFIG or TELCOVOICE_HAL_SCHEMA. Schema membership is not hardware write approval; snapshot, restoration and approval gates remain in Python.",
   "TelcoVoiceMgrHal_InitData":{"columns":["bStatus"],"valid":{"cases":[{"Case_ID":1,"parameters":{"bStatus":1}},{"Case_ID":2,"parameters":{"bStatus":0}}]},"invalid":{"cases":[]}},
-  "TelcoVoiceMgrHal_GetCallLogData":{
-    "columns":["handle","ParamName"],
-    "valid":{"cases":[{"Case_ID":1,"parameters":{"handle":"LIVE_HANDLE","ParamName":"Device.Services.VoiceService.$vs.CallLog.1.Session.1.Source.RTP.ReceiveInterarrivalJitter"}}]},
-    "invalid":{"cases":[
-      {"Case_ID":1,"parameters":{"handle":"LIVE_HANDLE","ParamName":null}},
-      {"Case_ID":2,"parameters":{"handle":"LIVE_HANDLE","ParamName":"Device.Services.VoiceService.$vs.Unknown.Parameter"}},
-      {"Case_ID":3,"parameters":{"handle":"NULL","ParamName":"Device.Services.VoiceService.$vs.CallLog.1.Session.1.Source.RTP.ReceiveInterarrivalJitter"}}
-    ]}
-  },
-  "TelcoVoiceHal_GetCallLogStats":{
-    "columns":["param_name"],
-    "valid":{"cases":[{"Case_ID":1,"parameters":{"param_name":"Device.Services.VoiceService.$vs.CallLog.1.Session.1.Source.RTP.ReceiveInterarrivalJitter"}}]},
-    "invalid":{"cases":[{"Case_ID":1,"parameters":{"param_name":null}},{"Case_ID":2,"parameters":{"param_name":"Device.Services.VoiceService.$vs.Unknown.Parameter"}},{"Case_ID":3,"parameters":{"param_name":"Device.Services.VoiceService.$vs.CallLog.1.Session.1.Source.RTP.PacketsReceived"}}]}
-  },
-  "TelcoVoiceHal_GetLineStats":{
-    "columns":["param_name"],
-    "valid":{"cases":[{"Case_ID":1,"parameters":{"param_name":"Device.Services.VoiceService.$vs.CallControl.Line.1.Stats.RTP.PacketsReceived"}}]},
-    "invalid":{"cases":[{"Case_ID":1,"parameters":{"param_name":null}},{"Case_ID":2,"parameters":{"param_name":"Device.Services.VoiceService.$vs.Unknown.Parameter"}},{"Case_ID":3,"parameters":{"param_name":"Device.Services.VoiceService.$vs.CallControl.Line.1.Stats.RTP.PacketsReceived"}}]}
-  },
   "TelcoVoiceMgrHal_AddCallCtrlOutMap":{
     "columns":["pVoiceService","pInsNumber","CallCtrlOutMapList"],
     "valid":{"cases":[{"Case_ID":1,"parameters":{"pVoiceService":"LIVE_HANDLE","pInsNumber":"INSTANCE_POINTER","CallCtrlOutMapList":"LIVE_LIST"}}]},
-    "invalid":{"cases":[{"Case_ID":1,"parameters":{"pVoiceService":null,"pInsNumber":"INSTANCE_POINTER","CallCtrlOutMapList":"LIVE_LIST"}},{"Case_ID":2,"parameters":{"pVoiceService":"LIVE_HANDLE","pInsNumber":null,"CallCtrlOutMapList":"LIVE_LIST"}},{"Case_ID":3,"parameters":{"pVoiceService":"LIVE_HANDLE","pInsNumber":"INSTANCE_POINTER","CallCtrlOutMapList":null}}]}
+    "invalid":{"cases":[]}
   },
   "TelcoVoiceMgrHal_AddCallCtrlNumberingPlan":{
     "columns":["pVoiceService","pInsNumber","CallCtrlNumPlanList"],
     "valid":{"cases":[{"Case_ID":1,"parameters":{"pVoiceService":"LIVE_HANDLE","pInsNumber":"INSTANCE_POINTER","CallCtrlNumPlanList":"LIVE_LIST"}}]},
-    "invalid":{"cases":[{"Case_ID":1,"parameters":{"pVoiceService":null,"pInsNumber":"INSTANCE_POINTER","CallCtrlNumPlanList":"LIVE_LIST"}},{"Case_ID":2,"parameters":{"pVoiceService":"LIVE_HANDLE","pInsNumber":null,"CallCtrlNumPlanList":"LIVE_LIST"}},{"Case_ID":3,"parameters":{"pVoiceService":"LIVE_HANDLE","pInsNumber":"INSTANCE_POINTER","CallCtrlNumPlanList":null}}]}
+    "invalid":{"cases":[]}
   },
-  "TelcoVoiceMgrHal_DelParam":{"columns":["param_name"],"valid":{"cases":[]},"invalid":{"cases":[{"Case_ID":1,"parameters":{"param_name":null}},{"Case_ID":2,"parameters":{"param_name":""}},{"Case_ID":3,"parameters":{"param_name":"Device.Services.VoiceService.$vs.Unknown.Parameter"}}]}},
   "TelcoVoiceMgrHal_SetLinkUp":{
     "columns":["uVsIndex","dns_server_address","ipAddrFamily","wanIpAddress"],
     "valid":{"cases":[{"Case_ID":1,"parameters":{"uVsIndex":"$vs","dns_server_address":"CONFIGURED_DNS","ipAddrFamily":"IPv6","wanIpAddress":"2a02:c7c:3a0c:5300::1"}}]},
-    "invalid":{"cases":[
-      {"Case_ID":1,"parameters":{"uVsIndex":"$vs","dns_server_address":null,"ipAddrFamily":"IPv6","wanIpAddress":"2a02:c7c:3a0c:5300::1"}},
-      {"Case_ID":2,"parameters":{"uVsIndex":"$vs","dns_server_address":"CONFIGURED_DNS","ipAddrFamily":null,"wanIpAddress":"2a02:c7c:3a0c:5300::1"}},
-      {"Case_ID":3,"parameters":{"uVsIndex":"$vs","dns_server_address":"CONFIGURED_DNS","ipAddrFamily":"IPv6","wanIpAddress":null}},
-      {"Case_ID":4,"parameters":{"uVsIndex":999999,"dns_server_address":"CONFIGURED_DNS","ipAddrFamily":"IPv6","wanIpAddress":"2a02:c7c:3a0c:5300::1"}}
-    ]}
+    "invalid":{"cases":[]}
   },
-  "TelcoVoiceMgrHal_GetCapabilities":{"columns":["vsIndex","output"],"valid":{"cases":[{"Case_ID":1,"parameters":{"vsIndex":"$vs","output":"VALID"}}]},"invalid":{"cases":[{"Case_ID":1,"parameters":{"vsIndex":"$vs","output":null}}]}},
-  "TelcoVoiceMgrHal_GetVoiceProfile":{"columns":["vsIndex","output"],"valid":{"cases":[{"Case_ID":1,"parameters":{"vsIndex":"$vs","output":"VALID"}}]},"invalid":{"cases":[{"Case_ID":1,"parameters":{"vsIndex":"$vs","output":null}}]}},
-  "TelcoVoiceMgrHal_GetPhyInterface":{"columns":["vsIndex","output"],"valid":{"cases":[{"Case_ID":1,"parameters":{"vsIndex":"$vs","output":"VALID"}}]},"invalid":{"cases":[{"Case_ID":1,"parameters":{"vsIndex":"$vs","output":null}}]}},
-  "TelcoVoiceMgrHal_EventSubscribe":{
-    "columns":["callback","event_name","event_notification_type"],
-    "valid":{"cases":[
-      {"Case_ID":1,"parameters":{"callback":"ENABLE","event_name":"Device.Services.VoiceService.$vs.X_RDK_Firewall_Rule_Data","event_notification_type":"onChange"}},
-      {"Case_ID":2,"parameters":{"callback":"ENABLE","event_name":"Device.Services.VoiceService.$vs.X_RDK_Firewall_Rule_Data","event_notification_type":"onChangeSyncTimeout"}},
-      {"Case_ID":3,"parameters":{"callback":"ENABLE","event_name":"Device.Services.VoiceService.$vs.X_RDK_Firewall_Rule_Data","event_notification_type":"onChangeSync"}},
-      {"Case_ID":4,"parameters":{"callback":"ENABLE","event_name":"Device.Services.VoiceService.$vs.X_RDK_Firewall_Rule_Data","event_notification_type":"interval"}}
-    ]},
-    "invalid":{"cases":[
-      {"Case_ID":1,"parameters":{"callback":"NULL","event_name":"Device.Services.VoiceService.$vs.X_RDK_Firewall_Rule_Data","event_notification_type":"onChange"}},
-      {"Case_ID":2,"parameters":{"callback":"ENABLE","event_name":null,"event_notification_type":"onChange"}},
-      {"Case_ID":3,"parameters":{"callback":"ENABLE","event_name":"Device.Services.VoiceService.$vs.X_RDK_Firewall_Rule_Data","event_notification_type":"invalid"}}
-    ]}
-  },
-  "eventcb_FirewallRuleData":{"columns":["msg","len"],"valid":{"cases":[{"Case_ID":1,"parameters":{"msg":null,"len":0}}]},"invalid":{"cases":[{"Case_ID":1,"parameters":{"msg":"not-json","len":8}}]}},
+  "TelcoVoiceMgrHal_GetCapabilities":{"columns":["vsIndex","output"],"valid":{"cases":[{"Case_ID":1,"parameters":{"vsIndex":"$vs","output":"VALID"}}]},"invalid":{"cases":[]}},
+  "TelcoVoiceMgrHal_GetVoiceProfile":{"columns":["vsIndex","output"],"valid":{"cases":[{"Case_ID":1,"parameters":{"vsIndex":"$vs","output":"VALID"}}]},"invalid":{"cases":[]}},
+  "TelcoVoiceMgrHal_GetPhyInterface":{"columns":["vsIndex","output"],"valid":{"cases":[{"Case_ID":1,"parameters":{"vsIndex":"$vs","output":"VALID"}}]},"invalid":{"cases":[]}},
+  "eventcb_FirewallRuleData":{"columns":["msg","len"],"valid":{"cases":[{"Case_ID":1,"parameters":{"msg":null,"len":0}}]},"invalid":{"cases":[]}},
   "TelcoVoiceMgrHal_SendJsonRequest":{
     "columns":["action","name","type","value"],
     "valid":{"cases":[
-      {"Case_ID":1,"parameters":{"action":"getSchema","name":"Device.Services.VoiceService.$vs.X_RDK_Firewall_Rule_Data","type":null,"value":null}},
-      {"Case_ID":2,"parameters":{"action":"getParameters","name":"Device.Services.VoiceService.$vs.X_RDK_Firewall_Rule_Data","type":null,"value":null}},
-      {"Case_ID":3,"parameters":{"action":"setParameters","name":"Device.Services.VoiceService.$vs.X_RDK_Firewall_Rule_Data","type":null,"value":null}},
-      {"Case_ID":4,"parameters":{"action":"subscribeEvent","name":"Device.Services.VoiceService.$vs.X_RDK_Firewall_Rule_Data","type":null,"value":null}},
-      {"Case_ID":5,"parameters":{"action":"getActiveSubscriptions","name":"Device.Services.VoiceService.$vs.X_RDK_Firewall_Rule_Data","type":null,"value":null}}
+      {"Case_ID":1,"parameters":{"action":"getSchema","name":null,"type":null,"value":null}},
+      {"Case_ID":2,"parameters":{"action":"getParameters","name":"Device.Services.VoiceService.1.X_RDK_DisableLoopCurrentUntilRegistered","type":null,"value":null}},
+      {"Case_ID":3,"parameters":{"action":"setParameters","name":null,"type":null,"value":null}},
+      {"Case_ID":4,"parameters":{"action":"subscribeEvent","name":null,"type":null,"value":null}},
+      {"Case_ID":5,"parameters":{"action":"getActiveSubscriptions","name":null,"type":null,"value":null}}
     ]},
-    "invalid":{"cases":[{"Case_ID":1,"parameters":{"action":null,"name":null,"type":null,"value":null}}]}
+    "invalid":{"cases":[]}
   }
 }

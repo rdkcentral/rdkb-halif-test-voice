@@ -37,6 +37,14 @@ individually visible skips.
 For host-only checks, set TELCOVOICE_L1_HOST_ONLY=1. This uses local API
 fixtures only, never discovers a DUT schema, and does not collect raft_env tests.
 Normal DUT runs still require and validate the HAL schema.
+
+Optional implementation smoke coverage: TELCOVOICE_CALL_LOG_SMOKE_PARAMETERS
+is a JSON array of exact, full schema-listed CallLog session leaf paths.
+When set, only those positive CallLog cases and the existing negatives are
+collected, with call-log-smoke IDs. Exact paths are read directly without
+subtree discovery or instance substitution. Replies must still pass strict
+schema/type/value validation. This is not full schema or native conformance.
+Leave the variable unset for the default full conformance selection.
 """
 import ctypes
 import errno
@@ -167,8 +175,77 @@ SCHEMA = _load_schema_for_config(CLI_CONFIG)
 SETTER_PREFIX = PREFIX if SCHEMA is not None else "Device.Services.VoiceService.1."
 
 
+def _fixed_negative_fixtures():
+    """Return fresh fixed argument-error fixtures; schema negatives stay separate."""
+    prefix = "Device.Services.VoiceService.$vs."
+    call_log = prefix + "CallLog.1.Session.1.Source.RTP."
+    line_stats = prefix + "CallControl.Line.1.Stats.RTP."
+    event = prefix + "X_RDK_Firewall_Rule_Data"
+    rows = {
+        SET: [
+            {"pName": "Device.Services.VoiceService.1.Alias", "pType": 999, "pValue": "TEST"},
+            {"pName": "Device.Services.VoiceService.1.Alias", "pType": 3, "pValue": None},
+            {"pName": "Device.Services.VoiceService.1.Alias", "pType": 0, "pValue": "TEST"},
+        ],
+        "TelcoVoiceMgrHal_GetCallLogData": [
+            {"handle": "LIVE_HANDLE", "ParamName": None},
+            {"handle": "LIVE_HANDLE", "ParamName": prefix + "Unknown.Parameter"},
+            {"handle": "NULL", "ParamName": call_log + "ReceiveInterarrivalJitter"},
+        ],
+        "TelcoVoiceHal_GetCallLogStats": [
+            {"param_name": None},
+            {"param_name": prefix + "Unknown.Parameter"},
+            {"param_name": call_log + "PacketsReceived"},
+        ],
+        "TelcoVoiceHal_GetLineStats": [
+            {"param_name": None},
+            {"param_name": prefix + "Unknown.Parameter"},
+            {"param_name": line_stats + "PacketsReceived"},
+        ],
+        "TelcoVoiceMgrHal_DelParam": [
+            {"param_name": None}, {"param_name": ""},
+            {"param_name": prefix + "Unknown.Parameter"},
+        ],
+        "TelcoVoiceMgrHal_EventSubscribe": [
+            {"callback": "NULL", "event_name": event, "event_notification_type": "onChange"},
+            {"callback": "ENABLE", "event_name": None, "event_notification_type": "onChange"},
+            {"callback": "ENABLE", "event_name": event, "event_notification_type": "invalid"},
+        ],
+        "eventcb_FirewallRuleData": [{"msg": "not-json", "len": 8}],
+        "TelcoVoiceMgrHal_SendJsonRequest": [
+            {"action": None, "name": None, "type": None, "value": None},
+        ],
+    }
+    for suffix, list_key in (
+        ("AddCallCtrlOutMap", "CallCtrlOutMapList"),
+        ("AddCallCtrlNumberingPlan", "CallCtrlNumPlanList"),
+    ):
+        valid = {"pVoiceService": "LIVE_HANDLE", "pInsNumber": "INSTANCE_POINTER",
+                 list_key: "LIVE_LIST"}
+        rows["TelcoVoiceMgrHal_" + suffix] = [
+            {**valid, key: None} for key in ("pVoiceService", "pInsNumber", list_key)
+        ]
+    link = {"uVsIndex": "$vs", "dns_server_address": "CONFIGURED_DNS",
+            "ipAddrFamily": "IPv6", "wanIpAddress": "2a02:c7c:3a0c:5300::1"}
+    rows["TelcoVoiceMgrHal_SetLinkUp"] = [
+        {**link, key: None} for key in ("dns_server_address", "ipAddrFamily", "wanIpAddress")
+    ] + [{**link, "uVsIndex": 999999}]
+    for suffix in ("GetCapabilities", "GetVoiceProfile", "GetPhyInterface"):
+        rows["TelcoVoiceMgrHal_" + suffix] = [{"vsIndex": "$vs", "output": None}]
+    return {
+        api: [{"Case_ID": number, "parameters": parameters}
+              for number, parameters in enumerate(parameters_list, 4 if api == SET else 1)]
+        for api, parameters_list in rows.items()
+    }
+
+
 def _load_inputs():
-    profile = _resolve_inputs(load_profile(REGISTRATION.profile, {}), VS)
+    profile = _resolve_inputs(
+        compat.initialize_profile_sections(load_profile(REGISTRATION.profile, {})), VS)
+    for api, fixtures in _fixed_negative_fixtures().items():
+        if profile[api]["invalid"]["cases"]:
+            raise ValueError(f"{api}: fixed negative fixtures belong in the Python test script")
+        profile[api]["invalid"]["cases"] = _resolve_inputs(fixtures, VS)
     if not HOST_ONLY:
         profile = apply_schema(profile, SCHEMA, VS)
     for api, section in profile.items():
@@ -339,6 +416,19 @@ def announce_source(source):
     emit("SOURCE", SOURCE_LABELS[source])
 
 
+def _string_candidates(observed):
+    """Keep distinct normal values without merging NULL/overlength contracts."""
+    yield "observed", observed
+    labels = ("empty", "representative", "NULL-value", "overlong")
+    seen = {observed}
+    for label, value in zip(labels, INPUTS["string_variants"]):
+        if label in ("empty", "representative"):
+            if value in seen:
+                continue
+            seen.add(value)
+        yield label, value
+
+
 def _build_cases():
     cases = []
     local_ids = Counter()
@@ -367,7 +457,17 @@ def _build_cases():
         for record in _local_records(PROFILE, SET, category):
             case_id = record["Case_ID"]
             label, kind = generic_labels[category][case_id]
-            target = record["parameters"]["pName"]
+            parameters = dict(record["parameters"])
+            malformed = category == "invalid"
+            reason = ""
+            if malformed and SCHEMA is not None:
+                target_row = next(
+                    (row for row in SETTER_INVENTORY if row["type"] == "string"), None)
+                if target_row is None:
+                    reason = "Malformed setter tests require a readable/writable schema string target"
+                else:
+                    parameters["pName"] = PREFIX + target_row["name"]
+            target = parameters["pName"]
             rejected = (category == "valid" and (
                 target in DUT_REJECTED_SETTERS or (
                     SCHEMA is not None and target not in {
@@ -375,19 +475,20 @@ def _build_cases():
                     }
                 )
             ))
-            add(SET, label, dict(record["parameters"]),
+            add(SET, label, parameters,
                 category="invalid" if rejected else category,
                 case_id=None if SCHEMA is not None else case_id,
                 expected=-1 if category == "invalid" or rejected else None,
-                kind="rejected-write" if rejected else "write",
-                dm_type=kind, source="dynamic")
+                kind="malformed-write" if malformed else "rejected-write" if rejected else "write",
+                dm_type=kind, source="dynamic", reason=reason)
 
     generic_names = {
         record["parameters"]["pName"]
         for record in _local_records(PROFILE, SET, "valid")
     }
     next_generic_id = max(
-        record["Case_ID"] for record in _local_records(PROFILE, SET, "valid")
+        (record["Case_ID"] for record in _local_records(PROFILE, SET, "valid")),
+        default=0,
     ) + 1
     for row in SETTER_INVENTORY:
         name = PREFIX + row["name"]
@@ -415,8 +516,7 @@ def _build_cases():
         kind, name = row["type"], PREFIX + row["name"]
         api, key, _ = TYPED[kind]
         if kind == "string":
-            labels = ("empty", "representative", "NULL-value", "overlong")
-            candidates = [("observed", row["observed"]), *zip(labels, INPUTS["string_variants"])]
+            candidates = _string_candidates(row["observed"])
         elif kind == "bool":
             candidates = list(zip(("TRUE", "FALSE"), INPUTS["bool_variants"]))
         else:
@@ -453,11 +553,16 @@ def _build_cases():
     for row in INVENTORY:
         add(GET, row["name"], {"name": PREFIX + row["name"]},
             expected=0, kind="read", dm_type=row["type"], source="dynamic")
-    add(GET, "NULL-struct", expected=-1, category="invalid", output_pointer="NULL_PARAM")
+    # Fixed argument-error scenarios belong to the test, not the schema profile.
+    add(GET, "NULL-struct", {"name": PREFIX + "Alias"},
+        expected=-1, category="invalid", output_pointer="NULL_PARAM")
     add(GET, "NULL-name-member", {}, expected=-1, category="invalid",
         reason="hal_param_t.name is a fixed C array, not a nullable pointer")
-    add(GET, "unknown-parameter", expected=-1, category="invalid")
-    add(GET, "nonexistent-instance", expected=-1, category="invalid")
+    add(GET, "unknown-parameter", {"name": PREFIX + "Unknown.Parameter"},
+        expected=-1, category="invalid")
+    add(GET, "nonexistent-instance",
+        {"name": PREFIX + "CallControl.NumberingPlan.999999.Alias"},
+        expected=-1, category="invalid")
     # Getter names the DUT reported as NOT_SUPPORTED (moved to the invalid
     # group by the `reclassify-getters` command below) must be rejected (-1).
     for record in _local_records(PROFILE, GET, "invalid"):
@@ -472,14 +577,18 @@ def _build_cases():
     api = "TelcoVoiceMgrHal_GetCallLogData"
     # GetCallLogData(handle, ParamName): telcovoice_compat reads ParamName via
     # getParameters; a NULL handle is the nullOutput contract.
-    for label in ("existing-path", "NULL-name", "unknown-name"):
-        add(api, label, category="valid" if label == "existing-path" else "invalid",
-            expected=0 if label == "existing-path" else -1)
+    for record in _local_records(PROFILE, api, "valid"):
+        add(api, record["parameters"]["ParamName"], dict(record["parameters"]),
+            expected=0, source="dynamic")
+    for label in ("NULL-name", "unknown-name"):
+        add(api, label, category="invalid", expected=-1)
     add(api, "NULL-service", expected=-1, category="invalid")
 
     for suffix in ("GetCallLogStats", "GetLineStats"):
         api = "TelcoVoiceHal_" + suffix
-        add(api, "existing-path", expected=0)
+        for record in _local_records(PROFILE, api, "valid"):
+            add(api, record["parameters"]["param_name"], dict(record["parameters"]),
+                expected=0, source="dynamic")
         add(api, "NULL-name", expected=-1, category="invalid")
         add(api, "unknown-name", expected=-1, category="invalid")
         add(api, "NULL-output", expected=-1, category="invalid", output_pointer="NULL_STATS")
@@ -552,14 +661,29 @@ def _build_cases():
         action = parameters["action"]
         reason = ""
         expected = None
-        if action in ("setParameters", "subscribeEvent"):
+        write_options = {}
+        if action == "setParameters":
+            row = next((row for row in SETTER_INVENTORY
+                        if PREFIX + row["name"] not in ACTION_PARAMETERS
+                        and PREFIX + row["name"] in CONFIRMED_WRITABLE_PARAMETERS), None)
+            if row is None:
+                reason = "JSON write requires a readable/writable non-action scalar target"
+            else:
+                parameters = {
+                    "action": action, "name": PREFIX + row["name"],
+                    "type": compat.TYPE_LABELS[TYPED[row["type"]][2]],
+                    "value": row["observed"],
+                }
+                write_options = {"kind": "write", "dm_type": row["type"]}
+        elif action == "subscribeEvent":
             reason = "Requires action-specific schema and isolated mutation/subscription cleanup fixture"
         elif action in ("getSchema", "getParameters", "getActiveSubscriptions"):
-            # Read-only json-hal actions: a served exchange is HAL success.
+            # Read-only JSON actions require validated action-specific replies.
             # Actions the deployed VL does not list are skipped by the compat
             # layer at request time, never reported as failures.
             expected = 0
-        add(api, action, dict(parameters), expected=expected, reason=reason, source="dynamic")
+        add(api, action, dict(parameters), expected=expected, reason=reason,
+            source="dynamic", **write_options)
     add(api, "NULL-jmsg", expected=-1, category="invalid")
     add(api, "empty-object", dict(INPUTS["exact_json_requests"]["empty_object"]), category="invalid",
         reason="IPC envelope builder cannot transmit an exact empty JSON object")
@@ -581,14 +705,55 @@ CASES = _build_cases()
 API_COUNTS.update(Counter(case.api for case in CASES))
 
 
+CALL_LOG_APIS = frozenset({
+    "TelcoVoiceMgrHal_GetCallLogData", "TelcoVoiceHal_GetCallLogStats",
+})
+
+
+def _call_log_smoke_parameters(raw, cases):
+    """Require an explicit, nonempty selection; never infer support from failures."""
+    if raw is None:
+        return None
+    try:
+        names = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("TELCOVOICE_CALL_LOG_SMOKE_PARAMETERS must be a JSON array") from exc
+    if not isinstance(names, list) or not names or any(
+            not isinstance(name, str) or not name for name in names):
+        raise ValueError("CallLog smoke selection requires a nonempty array of exact paths")
+    if len(set(names)) != len(names):
+        raise ValueError("CallLog smoke selection contains duplicate paths")
+    selected = frozenset(names)
+    for api in sorted(CALL_LOG_APIS):
+        available = {
+            case.parameters.get("ParamName", case.parameters.get("param_name"))
+            for case in cases if case.api == api and case.category == "valid"
+        }
+        missing = selected - available
+        if missing:
+            raise ValueError(
+                f"CallLog smoke paths are not positive schema/profile cases for {api}: "
+                + ", ".join(sorted(missing)))
+    return selected
+
+
+CALL_LOG_SMOKE_PARAMETERS = _call_log_smoke_parameters(
+    os.environ.get("TELCOVOICE_CALL_LOG_SMOKE_PARAMETERS"), CASES)
+
+
 def _params(api=None):
     """Select writable-only setter targets without renumbering JSON cases."""
     for case in CASES:
         if api is not None and case.api != api:
             continue
+        smoke = CALL_LOG_SMOKE_PARAMETERS is not None and case.api in CALL_LOG_APIS
+        if smoke and case.category == "valid":
+            name = case.parameters.get("ParamName", case.parameters.get("param_name"))
+            if name not in CALL_LOG_SMOKE_PARAMETERS:
+                continue
         if case.api in {SET, *(entry[0] for entry in TYPED.values())}:
             name = case.parameters.get("HalName", case.parameters.get("pName"))
-            if name not in CONFIRMED_WRITABLE_PARAMETERS:
+            if name not in CONFIRMED_WRITABLE_PARAMETERS and case.kind != "malformed-write":
                 continue
         marks = [pytest.mark.hal_case(api=case.api, case_type=case.category,
                                       case_id=case.case_id, source=case.source)]
@@ -596,7 +761,8 @@ def _params(api=None):
             marks.append(pytest.mark.skip(reason=case.reason))
         yield pytest.param(
             case,
-            id=f"{case.api}-{case.category}-{case.case_id:04d}-{case.label}",
+            id=("call-log-smoke-" if smoke else "")
+            + f"{case.api}-{case.category}-{case.case_id:04d}-{case.label}",
             marks=marks,
         )
 
@@ -619,10 +785,24 @@ def _check(result, expected):
         assert not re.search(r"^error:", result["output"], re.MULTILINE), result
 
 
+def _check_list_builder(result, case, expected):
+    """NULL cases validate the dispatcher, not native HAL NULL handling."""
+    if case.label in {"NULL-service", "NULL-instance", "NULL-list"}:
+        assert expected == -1, "Dispatcher NULL rejection must not expect success"
+        assert field(result["output"], "status") == -1, result
+        assert result["returncode"] == 1, result
+        assert _text(result["output"], "error") == "dispatcher rejected NULL argument", result
+        assert _text(result["output"], "reason") == "native API not called", result
+    else:
+        _check(result, expected)
+
+
 def _write_target(case):
     """Exact HAL parameter name mutated by a setter case (None for non-writes)."""
     if case.kind not in ("write", "overlong"):
         return None
+    if case.api == compat.LEGACY_SEND_JSON:
+        return case.parameters.get("name")
     return case.parameters.get("HalName", case.parameters.get("pName"))
 
 
@@ -802,7 +982,7 @@ def _restore_parameter(raft_env, case, parameters):
         yield
         return
 
-    if case.kind == "rejected-write":
+    if case.kind in ("rejected-write", "malformed-write"):
         # No mutation is expected, but a changed value still needs recovery.
         original = _read(raft_env, name, case.dm_type)
         restore_api, restore_key, _ = TYPED[case.dm_type]
@@ -954,7 +1134,17 @@ def test_05_telcovoice_set_param(raft_env, case):
             COMPONENT, raft_env, "TelcoVoiceMgrHal_SetParam",
             **_request_kwargs("TelcoVoiceMgrHal_SetParam", parameters),
         )
-        _check(result, expected)
+        if case.kind == "malformed-write":
+            _check_malformed_setter(result)
+        else:
+            _check(result, expected)
+
+
+def _check_malformed_setter(result):
+    """A dispatcher validation error is distinct from a vendor HAL rejection."""
+    assert field(result["output"], "status") == -1, result
+    assert result["returncode"] == 2, result
+    assert _text(result["output"], "error") == "invalid params array", result
 
 
 @pytest.mark.feature(name="string_parameters")
@@ -1042,22 +1232,53 @@ def test_10_telcovoice_get_single_parameter(raft_env, case):
         _text(response, "value")
 
 
+def _check_call_log_reply(result, parameters, expected):
+    """Validate generic leaf coverage; this is not native DML conformance."""
+    _check(result, expected)
+    if expected != 0:
+        return
+    name = parameters.get("ParamName", parameters.get("param_name"))
+    row = next((row for row in INVENTORY if PREFIX + row["name"] == name), None)
+    assert row is not None, f"Call-log leaf is absent from the selected scalar schema: {name}"
+    raw = result.get("raw_output", result["output"])
+    validated = compat.adapt_response(
+        compat.LEGACY_SEND_JSON,
+        {"returncode": result["returncode"], "output": raw},
+        request={"action": compat.GENERIC_GET, "name": name,
+                 "type": TYPED[row["type"]][2]},
+    )
+    assert validated["returncode"] == 0, (
+        f"Call-log generic JSON validation failed for {name}: "
+        f"{validated.get('compat_reason', 'unsuccessful response')}"
+    )
+
+
 def _require_call_log_session(raft_env, case, expected):
     """Resolve a live session leaf, then verify it before the original getter.
 
     Discover the required leaf under CallLog unless call_log_parameters maps
     the API to a verified exact path (for vendors without subtree expansion).
-    Empty successful reads leave the fixture unverified; errors remain failures.
+    Empty exact reads fail: they cannot establish absence of a fixture or
+    satisfy the positive getter contract. Subtree discovery remains advisory.
     """
     if case.category != "valid" or expected != 0:
         return dict(case.parameters)
     parameters = dict(case.parameters)
+    session_counts = {}
     name = case.parameters.get("ParamName", case.parameters.get("param_name"))
     match = re.fullmatch(
         r"(Device\.Services\.VoiceService\.\d+\.CallLog\.\d+\.Session\.\d+\.).+",
         name or "",
     )
     assert match, "Positive call-log fixture requires an exact session parameter path"
+    if CALL_LOG_SMOKE_PARAMETERS is not None:
+        assert name in CALL_LOG_SMOKE_PARAMETERS, "Unselected CallLog smoke path"
+        assert not OPTIONS.get("call_log_parameters"), (
+            "Remove call_log_parameters overrides for smoke mode; smoke paths are exact")
+        emit("COVERAGE",
+             f"Implementation smoke: exact read of {name}; no discovery or index substitution. "
+             "Unselected schema leaves are not covered; this is not native conformance.")
+        return parameters
     root = name.split(".CallLog.", 1)[0] + ".CallLog."
     suffix = name[len(match.group(1)):]
     overrides = OPTIONS.get("call_log_parameters", {})
@@ -1114,6 +1335,10 @@ def _require_call_log_session(raft_env, case, expected):
                 count = re.fullmatch(
                     re.escape(root) + r"(\d+)\.SessionNumberOfEntries", path)
                 if count:
+                    value = entry.get("value")
+                    assert type(value) is int and value >= 0, (
+                        f"Invalid session count in call-log discovery: {path}")
+                    session_counts[path] = value
                     branches.add(root + count.group(1) + ".Session.")
                 # Follow only advertised ancestors of the required leaf.
                 instance = re.match(
@@ -1133,13 +1358,10 @@ def _require_call_log_session(raft_env, case, expected):
                     branches.add(path)
             pending.extend(sorted(branches - visited - set(pending)))
         if not candidates:
-            pytest.skip(
-                f"No observable {suffix} fixture under {root}. Provision call/session "
-                "data and verify vendor enumeration, or configure "
-                f"call_log_parameters[{case.api!r}] with a verified exact leaf path. "
-                "Empty discovery is not proof of unsupported getter functionality."
-            )
-        name = name if name in candidates else candidates[0]
+            emit("PREREQUISITE",
+                 f"Enumeration found no {suffix}; probing the declared exact leaf {name}")
+        else:
+            name = name if name in candidates else candidates[0]
     key = "ParamName" if "ParamName" in parameters else "param_name"
     parameters[key] = name
     emit("PREREQUISITE", f"Checking exact call-log parameter: {name}")
@@ -1170,14 +1392,16 @@ def _require_call_log_session(raft_env, case, expected):
     assert len(entries) <= 1, "Call-log prerequisite reply contains duplicate parameter entries"
     if not entries:
         reason = (
-            f"Call-log prerequisite not established: exact leaf {name} returned params=[]. "
-            "Provision call/session data using the vendor-documented setup and "
-            "verify the configured call-log/session indexes and leaf getter. "
-            "Empty leaf data does not prove absence "
-            "or lack of getter support; the positive getter was not exercised."
+            f"Call-log exact-read validation failed: {name} returned params=[]. "
+            f"Advertised session counts: {json.dumps(session_counts, sort_keys=True)}. "
+            "Expected one matching parameter with a value; CLI success alone is insufficient. "
+            "A session count does not identify session indexes. Verify actual indexes, "
+            "call/session provisioning, and the vendor leaf getter. "
+            "This response does not prove an absent fixture or unsupported getter; "
+            "the original positive getter was not exercised."
         )
-        emit("PREREQUISITE", reason, "warning")
-        pytest.skip(reason)
+        emit("PREREQUISITE", reason, "error")
+        raise AssertionError(reason)
     emit("PREREQUISITE", "Exact call-log parameter is observable; checking the original getter")
     return parameters
 
@@ -1185,20 +1409,22 @@ def _require_call_log_session(raft_env, case, expected):
 @pytest.mark.feature(name="call_log")
 @pytest.mark.parametrize("case", tuple(_params("TelcoVoiceMgrHal_GetCallLogData")))
 def test_11_telcovoice_get_call_log_data(raft_env, case):
-    """Require observable session data for positive reads; check NULL rejection."""
+    """Generic CallLog leaf/adapter coverage, not native DML-object conformance."""
+    emit("COVERAGE", "GetCallLogData uses getParameters; native DML updates are not tested")
     expected = _expected(case)
     parameters = _require_call_log_session(raft_env, case, expected)
     result = run(
         COMPONENT, raft_env, "TelcoVoiceMgrHal_GetCallLogData",
         **_request_kwargs("TelcoVoiceMgrHal_GetCallLogData", parameters),
     )
-    _check(result, expected)
+    _check_call_log_reply(result, parameters, expected)
 
 
 @pytest.mark.feature(name="call_log")
 @pytest.mark.parametrize("case", tuple(_params("TelcoVoiceHal_GetCallLogStats")))
 def test_12_telcovoice_get_call_log_stats(raft_env, case):
-    """Require session data for positive statistics reads; retain negative cases."""
+    """Generic CallLog statistics/adapter coverage, not native API conformance."""
+    emit("COVERAGE", "GetCallLogStats uses getParameters; native API execution is not tested")
     expected = _expected(case)
     parameters = _require_call_log_session(raft_env, case, expected)
     result = run(
@@ -1207,7 +1433,7 @@ def test_12_telcovoice_get_call_log_stats(raft_env, case):
             "TelcoVoiceHal_GetCallLogStats", parameters, case.output_pointer,
         ),
     )
-    _check(result, expected)
+    _check_call_log_reply(result, parameters, expected)
 
 
 @pytest.mark.feature(name="line_stats")
@@ -1227,25 +1453,25 @@ def test_13_telcovoice_get_line_stats(raft_env, case):
 @pytest.mark.feature(name="call_control")
 @pytest.mark.parametrize("case", tuple(_params("TelcoVoiceMgrHal_AddCallCtrlOutMap")))
 def test_14_telcovoice_add_call_ctrl_out_map(raft_env, case):
-    """Keep handle combinations gated until an isolated DML fixture exists."""
+    """Check native valid calls and dispatcher-only rejection of NULL inputs."""
     expected = _expected(case)
     result = run(
         COMPONENT, raft_env, "TelcoVoiceMgrHal_AddCallCtrlOutMap",
         **_request_kwargs("TelcoVoiceMgrHal_AddCallCtrlOutMap", case.parameters),
     )
-    _check(result, expected)
+    _check_list_builder(result, case, expected)
 
 
 @pytest.mark.feature(name="call_control")
 @pytest.mark.parametrize("case", tuple(_params("TelcoVoiceMgrHal_AddCallCtrlNumberingPlan")))
 def test_15_telcovoice_add_call_ctrl_numbering_plan(raft_env, case):
-    """Keep numbering-plan mutations gated on live handles and cleanup support."""
+    """Check native valid calls and dispatcher-only rejection of NULL inputs."""
     expected = _expected(case)
     result = run(
         COMPONENT, raft_env, "TelcoVoiceMgrHal_AddCallCtrlNumberingPlan",
         **_request_kwargs("TelcoVoiceMgrHal_AddCallCtrlNumberingPlan", case.parameters),
     )
-    _check(result, expected)
+    _check_list_builder(result, case, expected)
 
 
 @pytest.mark.feature(name="parameters")
@@ -1324,16 +1550,51 @@ def _restore_link_state(raft_env):
         assert not errors, "Link-state cleanup failed: " + "; ".join(errors)
 
 
-@pytest.mark.feature(name="capabilities")
-@pytest.mark.parametrize("case", tuple(_params("TelcoVoiceMgrHal_GetCapabilities")))
-def test_18_telcovoice_get_capabilities(raft_env, case):
-    """Require the version-specific capabilities output-structure adapter."""
-    expected = _expected(case)
+def _run_capabilities_case(raft_env, case, expected):
+    """Validate the subtree, or schema leaves when recursive reads return empty."""
+    import logging
+
     result = run(
         COMPONENT, raft_env, "TelcoVoiceMgrHal_GetCapabilities",
         **_request_kwargs("TelcoVoiceMgrHal_GetCapabilities", case.parameters),
     )
+    document = compat._envelope(result.get("raw_output") or "")
+    empty_subtree = (
+        expected == 0
+        and case.parameters.get("output", "VALID") == "VALID"
+        and result.get("compat_reason", "").startswith("VL reply carries no ")
+        and document is not None
+        and document.get("params", document.get("Params")) == []
+        and compat._reply_error(document, compat.GENERIC_GET) is None
+        and compat._result_status(document) in (None, *compat.SUCCESS_STATUS)
+    )
+    if empty_subtree:
+        index, valid, _ = compat._object_read_request(None, case.parameters)
+        prefix = compat.CAPABILITIES_OBJECT.format(vs=index)
+        leaves = [
+            row for row in INVENTORY
+            if (PREFIX + row["name"]).startswith(prefix)
+            and PREFIX + row["name"] != prefix
+        ] if SCHEMA is not None and valid else []
+        assert leaves, (
+            f"Capabilities subtree returned params=[] and no schema-declared scalar "
+            f"getters exist under {prefix}; verify the DUT schema and vendor HAL "
+            f"capability support. Original result: {result}"
+        )
+        logging.getLogger(__name__).warning(
+            "Capabilities subtree returned no entries; checking %d schema-declared "
+            "exact leaves under %s", len(leaves), prefix)
+        for row in leaves:
+            _read(raft_env, PREFIX + row["name"], row["type"])
+        return
     _check(result, expected)
+
+
+@pytest.mark.feature(name="capabilities")
+@pytest.mark.parametrize("case", tuple(_params("TelcoVoiceMgrHal_GetCapabilities")))
+def test_18_telcovoice_get_capabilities(raft_env, case):
+    """Require capability data, using exact schema leaves if recursion is empty."""
+    _run_capabilities_case(raft_env, case, _expected(case))
 
 
 @pytest.mark.feature(name="voice_profile")
@@ -1399,13 +1660,44 @@ def _check_firewall_recording(result, parameters):
 @pytest.mark.feature(name="json_request")
 @pytest.mark.parametrize("case", tuple(_params("TelcoVoiceMgrHal_SendJsonRequest")))
 def test_23_telcovoice_send_json_request(raft_env, case):
-    """Check supported JSON actions; exact envelopes and mutations stay gated."""
+    """Check JSON reads and reversible writes; subscriptions remain isolated."""
     expected = _expected(case)
+    _run_json_case(raft_env, case, expected)
+
+
+def _run_json_case(raft_env, case, expected):
+    if case.parameters.get("action") == compat.GENERIC_SET:
+        name = case.parameters["name"]
+        assert name not in ACTION_PARAMETERS, "JSON writes cannot trigger action parameters"
+        assert name in CONFIRMED_WRITABLE_PARAMETERS, "JSON target is not confirmed writable"
+        assert name in {PREFIX + row["name"] for row in INVENTORY}, (
+            "JSON target requires a getter for snapshot/restore")
+        with _restore_parameter(raft_env, case, {"pName": name}):
+            result = _invoke(raft_env, case.api, case.parameters)
+            _check(result, expected)
+            if expected == 0:
+                written = compat._json_value(case.parameters["type"], case.parameters["value"])
+                assert written is not None, "JSON write value must be a supported scalar"
+                observed = _read(raft_env, name, case.dm_type)
+                assert observed == compat._flat_value(written), (
+                    f"{case.identity}: JSON write readback mismatch for {name}; "
+                    "original value will be restored")
+        return
     result = run(
         COMPONENT, raft_env, "TelcoVoiceMgrHal_SendJsonRequest",
         **_request_kwargs("TelcoVoiceMgrHal_SendJsonRequest", case.parameters),
     )
     _check(result, expected)
+    if expected == 0 and case.parameters.get("action") == compat.GENERIC_GET:
+        document = compat._envelope(result["output"])
+        assert document is not None, "Generic JSON read requires a response object"
+        reason = compat._generic_json_reply_error(document, case.parameters)
+        assert reason is None, reason
+        row = next((row for row in INVENTORY
+                    if PREFIX + row["name"] == case.parameters["name"]), None)
+        if row is not None:
+            assert compat._type_code(document["params"][0]) == TYPED[row["type"]][2], (
+                "Generic JSON read type differs from schema inventory")
 
 
 # --------------------------------------------------------------------------
@@ -1461,6 +1753,48 @@ def _cli_exchange(env, operation, payload, timeout):
                  timeout_seconds=timeout)
     output, rc = result.get("output", ""), result.get("returncode")
     return output, rc, _cli_envelope(output)
+
+
+@pytest.mark.parametrize("voice_service_index", [1, 3])
+def test_getter_fixed_negatives_are_defined_in_python(monkeypatch, voice_service_index):
+    from copy import deepcopy
+
+    module = sys.modules[__name__]
+    prefix = f"Device.Services.VoiceService.{voice_service_index}."
+    profile = deepcopy(PROFILE)
+    profile[GET]["valid"]["cases"] = []
+    profile[GET]["invalid"]["cases"] = [{
+        "Case_ID": 1,
+        "parameters": {"name": prefix + "WriteOnly", "type": 3, "value": ""},
+    }]
+    monkeypatch.setattr(module, "PROFILE", profile)
+    monkeypatch.setattr(module, "PREFIX", prefix)
+    monkeypatch.setattr(module, "INVENTORY", (
+        {"name": "Readable", "type": "string", "observed": ""},
+    ))
+    cases = [case for case in _build_cases() if case.api == GET]
+    assert len(cases) == 6
+    assert cases[0].parameters == {"name": prefix + "Readable"}
+    assert cases[0].expected == 0
+    assert cases[0].source == "dynamic"
+    fixed = cases[1:5]
+    assert [case.label for case in fixed] == [
+        "NULL-struct", "NULL-name-member", "unknown-parameter", "nonexistent-instance",
+    ]
+    assert [case.parameters for case in fixed] == [
+        {"name": prefix + "Alias"}, {}, {"name": prefix + "Unknown.Parameter"},
+        {"name": prefix + "CallControl.NumberingPlan.999999.Alias"},
+    ]
+    assert [case.case_id for case in fixed] == [1, 2, 3, 4]
+    assert all(case.category == "invalid" and case.expected == -1
+               and case.source == "static" for case in fixed)
+    assert fixed[0].output_pointer == "NULL_PARAM"
+    assert [bool(case.reason) for case in fixed] == [False, True, False, False]
+    assert cases[-1].parameters == {"name": prefix + "WriteOnly"}
+    assert cases[-1].case_id == 5
+    assert cases[-1].category == "invalid"
+    assert cases[-1].expected == -1
+    assert cases[-1].source == "dynamic"
 
 
 def test_host_only_import_does_not_discover_schema(monkeypatch):
@@ -1542,6 +1876,147 @@ def test_normal_import_still_requires_schema(monkeypatch):
     monkeypatch.setattr(compat, "load_schema", lambda *args, **kwargs: None)
     with pytest.raises(ValueError, match="requires a HAL schema"):
         runpy.run_path(str(Path(__file__)))
+
+
+@pytest.mark.parametrize("index", [1, 3])
+def test_fixed_negative_fixtures_are_python_owned(monkeypatch, index):
+    from copy import deepcopy
+
+    raw = json.loads((ROOT / "configs/telcovoice_hal.json").read_text())
+    assert all(not section["invalid"]["cases"]
+               for section in raw.values() if isinstance(section, dict) and "invalid" in section)
+    original = deepcopy(raw)
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "HOST_ONLY", True)
+    monkeypatch.setattr(module, "VS", index)
+    monkeypatch.setattr(module, "load_profile", lambda *_: raw)
+    loaded = _load_inputs()
+    fixtures = _fixed_negative_fixtures()
+    assert sum(map(len, fixtures.values())) == 33
+    for api, records in fixtures.items():
+        assert loaded[api]["invalid"]["cases"] == _resolve_inputs(records, index)
+        assert [row["Case_ID"] for row in records] == list(
+            range(4 if api == SET else 1, (4 if api == SET else 1) + len(records)))
+    params = loaded["TelcoVoiceMgrHal_GetCapabilities"]["invalid"]["cases"][0]["parameters"]
+    assert params == {"vsIndex": index, "output": None}
+    assert raw == original
+    loaded[SET]["invalid"]["cases"][0]["parameters"]["pType"] = -123
+    assert _fixed_negative_fixtures()[SET][0]["parameters"]["pType"] == 999
+    assert _load_inputs()[SET]["invalid"]["cases"][0]["parameters"]["pType"] == 999
+
+
+def test_empty_profile_sections_are_constructed_in_python():
+    from copy import deepcopy
+
+    raw = json.loads((ROOT / "configs/telcovoice_hal.json").read_text())
+    original = deepcopy(raw)
+    assert all(section["valid"]["cases"] or section["invalid"]["cases"]
+               for section in raw.values() if isinstance(section, dict) and "columns" in section)
+    initialized = compat.initialize_profile_sections(raw)
+    generated = set(initialized) - set(raw)
+    assert generated == {
+        SET, GET, *(entry[0] for entry in TYPED.values()),
+        "TelcoVoiceMgrHal_GetCallLogData", "TelcoVoiceHal_GetCallLogStats",
+        "TelcoVoiceHal_GetLineStats", "TelcoVoiceMgrHal_DelParam",
+        "TelcoVoiceMgrHal_EventSubscribe",
+    }
+    for api in generated:
+        assert initialized[api]["columns"]
+        assert initialized[api]["valid"] == {"cases": []}
+        assert initialized[api]["invalid"] == {"cases": []}
+    assert initialized[SET]["columns"] == ["pName", "pType", "pValue"]
+    assert initialized[GET]["columns"] == ["name", "type", "value"]
+    assert compat.initialize_profile_sections(initialized) == initialized
+    assert all(initialized[key] == value for key, value in raw.items())
+    initialized[SET]["valid"]["cases"].append({"Case_ID": 1})
+    assert initialized[GET]["valid"]["cases"] == []
+    assert compat.initialize_profile_sections(raw)[SET]["valid"]["cases"] == []
+    initialized["TelcoVoiceMgrHal_InitData"]["valid"]["cases"].clear()
+    assert raw == original
+    optional = {**raw, "schema_required": False}
+    assert compat.apply_schema(optional, None) == compat.initialize_profile_sections(optional)
+
+
+def test_fixed_negative_json_duplicates_are_rejected(monkeypatch):
+    raw = compat.initialize_profile_sections(
+        json.loads((ROOT / "configs/telcovoice_hal.json").read_text()))
+    raw[SET]["invalid"]["cases"] = _fixed_negative_fixtures()[SET]
+    monkeypatch.setattr(sys.modules[__name__], "load_profile", lambda *_: raw)
+    with pytest.raises(ValueError, match="fixed negative fixtures belong in the Python"):
+        _load_inputs()
+
+
+@pytest.mark.parametrize("index", [1, 3])
+@pytest.mark.parametrize("with_optional_inputs", [True, False])
+def test_remaining_valid_inputs_are_schema_derived(monkeypatch, index, with_optional_inputs):
+    from copy import deepcopy
+
+    prefix = f"Device.Services.VoiceService.{index}."
+    readable = {prefix + "SchemaString": (3, "schema-value")}
+    if with_optional_inputs:
+        readable.update({
+            prefix + "CallLog.1.Session.1.Source.RTP.Counter": (2, 0),
+            prefix + "CallLog.1.StartTime": (3, ""),
+            prefix + "CallControl.Line.1.Stats.Counter": (2, 0),
+            prefix + "CallControl.Line.1.Enable": (0, 1),
+        })
+    inventory = {"get": readable, "set": {prefix + "SchemaString": (3, "schema-value")},
+                 "excluded": set()}
+    monkeypatch.setattr(compat, "schema_inventory", lambda schema, index: inventory)
+    schema = {"definitions": {
+        "subscribeEventSupportedList": {"anyOf": [{
+            "properties": {"name": {
+                "pattern": r"^Device\.Services\.VoiceService\.\d+\.SchemaEvent$"}}
+        }] if with_optional_inputs else []},
+        "notificationType": {"enum": ["onChange", "interval", "onChange"]},
+    }}
+    original = deepcopy(PROFILE)
+    for record in original[compat.LEGACY_SEND_JSON]["valid"]["cases"]:
+        if record["parameters"]["action"] == "getParameters":
+            record["parameters"]["name"] = "Device.Services.VoiceService.1.SchemaString"
+    unchanged = deepcopy(original)
+    expanded = compat.apply_schema(original, schema, index)
+    assert original == unchanged
+    assert expanded[SET]["valid"]["cases"] == []
+    for api, key, fragment in (
+        ("TelcoVoiceMgrHal_GetCallLogData", "ParamName", "CallLog."),
+        ("TelcoVoiceHal_GetCallLogStats", "param_name", "CallLog."),
+        ("TelcoVoiceHal_GetLineStats", "param_name", "CallControl.Line.1.Stats."),
+    ):
+        cases = expanded[api]["valid"]["cases"]
+        assert len(cases) == int(with_optional_inputs)
+        assert all(row["parameters"][key].startswith(prefix + fragment) for row in cases)
+        assert expanded[api]["invalid"] == original[api]["invalid"]
+    events = expanded["TelcoVoiceMgrHal_EventSubscribe"]["valid"]["cases"]
+    assert len(events) == (2 if with_optional_inputs else 0)
+    assert all(row["parameters"]["event_name"] == prefix + "SchemaEvent" for row in events)
+    raw = {row["parameters"]["action"]: row["parameters"] for row in
+           expanded["TelcoVoiceMgrHal_SendJsonRequest"]["valid"]["cases"]}
+    assert raw["getParameters"]["name"] == prefix + "SchemaString"
+    assert raw["getParameters"]["type"] == "string"
+    assert raw["setParameters"]["name"] == prefix + "SchemaString"
+    assert raw["setParameters"]["value"] == "schema-value"
+    assert raw["getSchema"]["name"] is None
+    assert raw["getActiveSubscriptions"]["name"] is None
+    generic = expanded[SET]["invalid"]["cases"]
+    assert len(generic) == 3
+    assert [row["parameters"]["pType"] for row in generic] == [999, 3, 0]
+
+
+@pytest.mark.parametrize("target", [None, "", " ", 7, "Missing",
+                                   "Device.Services.VoiceService.9.SchemaString"])
+def test_generic_json_smoke_target_rejects_invalid_configuration(monkeypatch, target):
+    from copy import deepcopy
+    profile = deepcopy(PROFILE)
+    for record in profile[compat.LEGACY_SEND_JSON]["valid"]["cases"]:
+        if record["parameters"]["action"] == "getParameters":
+            record["parameters"]["name"] = target
+    monkeypatch.setattr(compat, "schema_inventory", lambda schema, index: {
+        "get": {"Device.Services.VoiceService.1.SchemaString": (3, "")},
+        "set": {}, "excluded": set(),
+    })
+    with pytest.raises(ValueError, match="SendJsonRequest getParameters"):
+        compat.apply_schema(profile, {"definitions": {}}, 1)
 
 
 def test_schema_inventory_excludes_unsigned_long():
@@ -2275,13 +2750,40 @@ def cli_reclassify_setters(args):
 # =============================================================================
 
 
-@pytest.fixture(scope="module")
+def _offline_component(registered):
+    """Keep host checks independent of live discovery and other test cases."""
+    from copy import deepcopy
+    from dataclasses import replace
+
+    options = deepcopy(registered.options)
+    options.pop("deployed_apis", None)
+    return replace(registered, options=options)
+
+
+@pytest.fixture
 def component():
     try:
         get_settings()
     except RuntimeError:
         configure(create_settings())
-    return get_settings().components["telcovoice"]
+    return _offline_component(get_settings().components["telcovoice"])
+
+
+def test_offline_component_does_not_inherit_or_mutate_live_state(component):
+    from dataclasses import replace
+
+    live = replace(component, options={
+        **component.options, "deployed_apis": frozenset({"getParameters"}),
+        "nested_fixture": {"values": [1]},
+    })
+    isolated = _offline_component(live)
+    assert isolated is not live
+    assert "deployed_apis" not in isolated.options
+    isolated.options["deployed_apis"] = frozenset({"addCallCtrlOutMap"})
+    isolated.options["nested_fixture"]["values"].append(2)
+    assert live.options["deployed_apis"] == frozenset({"getParameters"})
+    assert live.options["nested_fixture"]["values"] == [1]
+    assert "deployed_apis" not in _offline_component(live).options
 
 
 def _args(command):
@@ -2715,6 +3217,124 @@ def test_capabilities_and_voice_profile_are_subtree_reads(component, monkeypatch
     assert wrong["output"] == "status: -1\nerror: HAL operation failed\n"
 
 
+@pytest.mark.parametrize("leaf_reply", ["valid", "empty", "wrong-name", "wrong-type", "error"])
+def test_capabilities_empty_subtree_checks_exact_schema_leaves(monkeypatch, leaf_reply):
+    from types import SimpleNamespace
+
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "SCHEMA", {"definitions": {}})
+    monkeypatch.setattr(module, "INVENTORY", [
+        {"name": "Capabilities.MaxLineCount", "type": "uint", "observed": "2"},
+        {"name": "Capabilities.SIP.Role", "type": "string", "observed": "UserAgent"},
+        {"name": "Alias", "type": "string", "observed": "unrelated"},
+    ])
+    requests = []
+
+    def fake_run(component, env, api, **kwargs):
+        request = json.loads(kwargs["parameters_json"])
+        requests.append((api, request))
+        reply = {"action": "getParametersResponse", "params": []}
+        if api == GET:
+            name = request["name"]
+            string_leaf = name.endswith(".Role")
+            entry = {"name": name, "type": "string" if string_leaf else "unsignedInt",
+                     "value": "UserAgent" if string_leaf else 2}
+            if leaf_reply == "wrong-name":
+                entry["name"] = PREFIX + "Alias"
+            if leaf_reply == "wrong-type":
+                entry["type"] = "boolean"
+            if leaf_reply != "empty":
+                reply["params"] = [entry]
+            if leaf_reply == "error":
+                reply["error"] = "vendor failure"
+        return compat.adapt_response(
+            api, {"output": "status: 0\n" + json.dumps(reply), "returncode": 0},
+            request=request)
+
+    monkeypatch.setattr(module, "run", fake_run)
+    case = SimpleNamespace(parameters={
+        "vsIndex": int(PREFIX.rstrip(".").rsplit(".", 1)[1]), "output": "VALID"})
+    if leaf_reply == "valid":
+        _run_capabilities_case(None, case, 0)
+        assert requests == [
+            (compat.LEGACY_GET_CAPABILITIES, case.parameters),
+            (GET, {"name": PREFIX + "Capabilities.MaxLineCount"}),
+            (GET, {"name": PREFIX + "Capabilities.SIP.Role"}),
+        ]
+    else:
+        with pytest.raises(AssertionError):
+            _run_capabilities_case(None, case, 0)
+        assert len(requests) == 2
+
+
+@pytest.mark.parametrize("schema,rows", [
+    (None, [{"name": "Capabilities.MaxLineCount", "type": "uint"}]),
+    ({"definitions": {}}, []),
+    ({"definitions": {}}, [{"name": "Alias", "type": "string"}]),
+])
+def test_capabilities_empty_without_schema_leaves_fails(monkeypatch, schema, rows):
+    from types import SimpleNamespace
+
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "SCHEMA", schema)
+    monkeypatch.setattr(module, "INVENTORY", rows)
+    case = SimpleNamespace(parameters={
+        "vsIndex": int(PREFIX.rstrip(".").rsplit(".", 1)[1]), "output": "VALID"})
+    reply = compat.adapt_response(
+        compat.LEGACY_GET_CAPABILITIES,
+        {"output": json.dumps({"action": "getParametersResponse", "params": []}),
+         "returncode": 0}, request=case.parameters)
+    monkeypatch.setattr(module, "run", lambda *args, **kwargs: reply)
+    with pytest.raises(AssertionError, match="no schema-declared scalar getters"):
+        _run_capabilities_case(None, case, 0)
+
+
+@pytest.mark.parametrize("failure", ["transport", "vendor", "wrong-action", "malformed", "null"])
+def test_capabilities_errors_never_retry_leaves(monkeypatch, failure):
+    from types import SimpleNamespace
+
+    module = sys.modules[__name__]
+    document = {"action": "getParametersResponse", "params": []}
+    result = {"returncode": 0, "output": ""}
+    if failure == "vendor":
+        document["error"] = "vendor failure"
+    elif failure == "wrong-action":
+        document["action"] = "setParametersResponse"
+    elif failure == "malformed":
+        document["params"] = {}
+    result["output"] = json.dumps(document)
+    if failure == "transport":
+        result["returncode"] = 1
+    elif failure == "null":
+        result = {"returncode": 1, "output": "status: -1\nerror: HAL operation failed\n"}
+    case = SimpleNamespace(parameters={
+        "vsIndex": int(PREFIX.rstrip(".").rsplit(".", 1)[1]),
+        "output": None if failure == "null" else "VALID"})
+    result = compat.adapt_response(
+        compat.LEGACY_GET_CAPABILITIES, result, request=case.parameters)
+    monkeypatch.setattr(module, "run", lambda *args, **kwargs: result)
+
+    def forbidden_read(*args):
+        pytest.fail("An error or NULL-output request must not retry scalar reads")
+
+    monkeypatch.setattr(module, "_read", forbidden_read)
+    if failure == "null":
+        _run_capabilities_case(None, case, -1)
+    else:
+        with pytest.raises(AssertionError):
+            _run_capabilities_case(None, case, 0)
+
+
+def test_settings_import_without_execution_exception_alias(monkeypatch):
+    import runpy
+    from framework.core.configuration import UnsupportedRequestError
+
+    monkeypatch.delattr(compat.execution, "UnsupportedRequestError", raising=False)
+    namespace = runpy.run_path(str(ROOT / "configs" / "telcovoice_settings.py"))
+    assert namespace["UnsupportedByDeployedVL"].__bases__ == (UnsupportedRequestError,)
+    assert issubclass(compat.UnsupportedByDeployedVL, UnsupportedRequestError)
+
+
 def test_get_call_log_data_reads_param_name(component, monkeypatch):
     api = compat.LEGACY_GET_CALL_LOG_DATA
     name = "Device.Services.VoiceService.1.CallLog.1.Session.1.Source.RTP.PacketsReceived"
@@ -2780,6 +3400,7 @@ def test_del_param_uses_dispatcher_operation(component, monkeypatch):
 ])
 def test_add_call_ctrl_uses_dispatcher_operation(component, monkeypatch, api, operation,
                                                  list_key):
+    monkeypatch.setitem(component.options, "deployed_apis", frozenset({operation}))
     live = {"pVoiceService": "LIVE_HANDLE", "pInsNumber": "INSTANCE_POINTER",
             list_key: "LIVE_LIST"}
     cmd = compat.build_command(component, api, parameters=live)
@@ -2832,6 +3453,73 @@ def test_get_voice_services_non_json_reply_is_left_untouched():
 
 def _json_arg(cmd):
     return json.loads(next(a for a in _args(cmd) if a.startswith("--json="))[len("--json="):])
+
+
+@pytest.mark.parametrize("observed", ["", "TEST", "other", "OVERLONG"])
+def test_string_candidates_are_unique_without_losing_boundaries(observed):
+    candidates = list(_string_candidates(observed))
+    normal = [(label, value) for label, value in candidates
+              if label not in ("NULL-value", "overlong")]
+    assert len({value for _, value in normal}) == len(normal)
+    assert normal[0] == ("observed", observed)
+    assert {value for _, value in normal} == {observed, "", "TEST"}
+    assert ("NULL-value", None) in candidates
+    assert ("overlong", "OVERLONG") in candidates
+
+
+@pytest.mark.parametrize("index", [1, 3])
+@pytest.mark.parametrize("has_target", [True, False])
+def test_malformed_setter_cases_remain_collected(monkeypatch, index, has_target):
+    module = sys.modules[__name__]
+    prefix = f"Device.Services.VoiceService.{index}."
+    rows = ({"name": "SchemaString", "type": "string", "observed": ""},) if has_target else ()
+    monkeypatch.setattr(module, "SCHEMA", {})
+    monkeypatch.setattr(module, "PREFIX", prefix)
+    monkeypatch.setattr(module, "SETTER_INVENTORY", rows)
+    monkeypatch.setattr(module, "_writable_rows", rows)
+    monkeypatch.setattr(module, "CONFIRMED_WRITABLE_PARAMETERS",
+                        frozenset({prefix + "SchemaString"}) if has_target else frozenset())
+    monkeypatch.setattr(module, "CASES", _build_cases())
+    collected = [param for param in _params(SET)
+                 if param.values[0].kind == "malformed-write"]
+    assert len(collected) == 3
+    cases = [param.values[0] for param in collected]
+    assert {case.label for case in cases} == {
+        "invalid-type", "NULL-value", "mismatched-type"}
+    assert len({case.identity for case in cases}) == 3
+    assert all(case.category == "invalid" and case.expected == -1 for case in cases)
+    assert all(bool(case.reason) == (not has_target) for case in cases)
+    assert all(any(mark.name == "skip" for mark in param.marks) == (not has_target)
+               for param in collected)
+    if has_target:
+        assert all(case.parameters["pName"] == prefix + "SchemaString" for case in cases)
+
+
+@pytest.mark.parametrize("code,value,label", [
+    (999, "TEST", "invalid"), (3, None, "string"), (0, "TEST", "boolean"),
+])
+def test_malformed_setter_transport_preserves_invalid_input(component, code, value, label):
+    name = PREFIX + "X_RDK_BoundIfName"
+    request = {"pName": name, "pType": code, "pValue": value}
+    for kwargs in ({"parameters": request}, {"parameters_json": json.dumps(request)}):
+        command = compat.build_command(component, SET, **kwargs)
+        assert "--api=setParameters" in _args(command)
+        assert _json_arg(command) == {
+            "params": [{"name": name, "type": label, "value": value}]}
+    result = {"output": "status: -1\nerror: invalid params array\n", "returncode": 2}
+    assert compat.adapt_response(SET, result, request=request) is result
+    _check_malformed_setter(result)
+
+
+@pytest.mark.parametrize("result", [
+    {"output": "status: 0\n", "returncode": 0},
+    {"output": "status: -1\nerror: HAL operation failed\n", "returncode": 1},
+    {"output": "status: -1\nerror: unknown API\n", "returncode": 2},
+    {"output": "status: -1\nerror: invalid params array\n", "returncode": 1},
+])
+def test_malformed_setter_does_not_accept_unrelated_failures(result):
+    with pytest.raises(AssertionError):
+        _check_malformed_setter(result)
 
 
 @pytest.mark.parametrize("api, request_, expected", [
@@ -3070,7 +3758,7 @@ def test_init_data_skips_without_deployed_initdata(component, monkeypatch, state
 
 
 def test_dispatcher_init_data_writes_both_states():
-    source = (ROOT / "components/telcovoice/dispatcher/src/telcovoicehal_apis.c").read_text()
+    source = _host_source("dispatcher/src/telcovoicehal_apis.c")
     branch = source.split("static int call_initData(", 1)[1].split(
         "static int call_terminate(", 1)[0]
     assert "write_hal_init(status, 0)" in branch
@@ -3328,33 +4016,151 @@ def test_untranslatable_send_json_raises(component, request_):
                              output_pointer="NULL")
 
 
-def test_send_json_served_reply_is_left_untouched():
-    reply = {"action": "getParametersResponse", "params": [{"name": _FIREWALL, "value": ""}]}
+def test_send_json_validated_reply_is_left_untouched():
+    reply = {"action": "getParametersResponse",
+             "params": [{"name": _FIREWALL, "type": "string", "value": ""}]}
     result = {"output": "status: 0\n" + json.dumps(reply) + "\n", "returncode": 0}
-    assert compat.adapt_response(compat.LEGACY_SEND_JSON, result) is result
+    assert compat.adapt_response(
+        compat.LEGACY_SEND_JSON, result,
+        request={"action": "getParameters", "name": _FIREWALL}) is result
 
 
 @pytest.mark.parametrize("reply", [
-    {"Result": {"Status": "Failure"}},
+    {"action": "result", "Result": {"Status": "Failure"}},
     {"action": "getParametersResponse", "error": "no such parameter"},
 ])
 def test_send_json_failed_reply_is_negative(reply):
     result = {"output": "status: 0\n" + json.dumps(reply) + "\n", "returncode": 0}
-    adapted = compat.adapt_response(compat.LEGACY_SEND_JSON, result)
+    adapted = compat.adapt_response(
+        compat.LEGACY_SEND_JSON, result,
+        request={"action": "getParameters", "name": _FIREWALL})
     assert adapted["output"] == "status: -1\nerror: HAL operation failed\n"
     assert adapted["returncode"] == 1
 
 
-def test_telcovoice_autotools_dml_is_explicit_and_feature_gated():
-    """The SDK-dependent APIs are opt-in, never advertised in reduced builds."""
-    source = (ROOT / "components/telcovoice/configure.ac").read_text()
+@pytest.mark.parametrize("params", [
+    [], None, {}, [None],
+    [{"name": _FIREWALL, "type": "string", "value": ""}] * 2,
+    [{"name": _FIREWALL + ".wrong", "type": "string", "value": ""}],
+    [{"name": _FIREWALL, "value": ""}],
+    [{"name": _FIREWALL, "type": "string"}],
+    [{"name": _FIREWALL, "type": "string", "value": None}],
+    [{"name": _FIREWALL, "type": "string", "value": {}}],
+    [{"name": _FIREWALL, "type": "boolean", "value": "false"}],
+    [{"name": _FIREWALL, "type": "int", "value": True}],
+    [{"name": _FIREWALL, "type": "int", "value": 2147483648}],
+    [{"name": _FIREWALL, "type": "unsignedInt", "value": -1}],
+    [{"name": _FIREWALL, "type": "unsignedInt", "value": 4294967296}],
+    [{"name": _FIREWALL, "type": "unknown", "value": ""}],
+])
+def test_generic_json_read_rejects_invalid_entries(params):
+    reply = {"action": "getParametersResponse", "params": params}
+    result = {"output": "status: 0\n" + json.dumps(reply), "returncode": 0}
+    adapted = compat.adapt_response(
+        compat.LEGACY_SEND_JSON, result,
+        request={"action": "getParameters", "name": _FIREWALL})
+    assert adapted["returncode"] == 1
+    assert adapted["output"] == "status: -1\nerror: invalid JSON HAL response\n"
+    assert adapted["raw_output"] == result["output"]
+    assert adapted["compat_reason"]
+    with pytest.raises(AssertionError):
+        _check(adapted, -1)  # Malformed responses are not expected HAL rejection.
+
+
+@pytest.mark.parametrize("kind,value", [
+    ("boolean", False), ("int", -2147483648), ("int", 2147483647),
+    ("unsignedInt", 0), ("unsignedInt", 4294967295), ("string", ""),
+])
+def test_generic_json_read_accepts_typed_scalars(kind, value):
+    request = {"action": "getParameters", "name": _FIREWALL, "type": kind}
+    reply = {"action": "getParametersResponse",
+             "params": [{"name": _FIREWALL, "type": kind, "value": value}]}
+    result = {"output": "status: 0\n" + json.dumps(reply), "returncode": 0}
+    assert compat.adapt_response(compat.LEGACY_SEND_JSON, result, request=request) is result
+    request["type"] = "boolean" if kind != "boolean" else "string"
+    assert compat.adapt_response(
+        compat.LEGACY_SEND_JSON, result, request=request)["returncode"] == 1
+
+
+@pytest.mark.parametrize("operation,reply,valid", [
+    ("getSchema", {"action": "getSchemaResponse",
+                   "SchemaInfo": {"FilePath": "/etc/voice/schema.json"}}, True),
+    ("getSchema", {"action": "getSchemaResponse"}, False),
+    ("getSchema", {"action": "getSchemaResponse", "SchemaInfo": []}, False),
+    ("getSchema", {"action": "getSchemaResponse", "SchemaInfo": {"FilePath": ""}}, False),
+    ("getSchema", {"action": "result", "Result": {"Status": "Success"}}, False),
+    ("getParameters", {"action": "result", "Result": {"Status": "Success"}}, False),
+    ("getParameters", {"Result": {"Status": "Failure"}}, False),
+    ("getParameters", {"action": "getSchemaResponse", "Result": {"Status": "Failure"}}, False),
+    ("getParameters", {"action": "getParametersResponse", "Result": {"Status": True}}, False),
+    ("getParameters", {}, False),
+    ("setParameters", {"action": "result", "Result": {"Status": "Success"}}, True),
+    ("setParameters", {"action": "result"}, False),
+    ("setParameters", {"action": "result", "Result": {"Status": True}}, False),
+    ("setParameters", {"action": "getParametersResponse", "params": []}, False),
+    ("setParameters", {"Result": {"Status": "Success"}}, False),
+])
+def test_generic_json_reply_requires_matching_action_and_payload(operation, reply, valid):
+    result = {"output": "status: 0\n" + json.dumps(reply), "returncode": 0}
+    adapted = compat.adapt_response(
+        compat.LEGACY_SEND_JSON, result, request={"action": operation, "name": _FIREWALL})
+    if valid:
+        assert adapted is result
+    else:
+        assert adapted["returncode"] == 1
+        assert "invalid JSON HAL response" in adapted["output"]
+
+
+@pytest.mark.parametrize("output", ["status: 0\n", "status: 0\n{bad}", "status: 0\n[]"])
+def test_generic_json_success_requires_decodable_object(output):
+    result = {"output": output, "returncode": 0}
+    adapted = compat.adapt_response(
+        compat.LEGACY_SEND_JSON, result, request={"action": "getSchema"})
+    assert adapted["returncode"] == 1
+    assert adapted["raw_output"] == output
+
+
+@pytest.mark.parametrize("returncode,status", [(1, 0), (0, -1), (1, -1)])
+def test_generic_json_preserves_cli_failures(returncode, status):
+    result = {"output": f"status: {status}\n" + json.dumps({
+        "action": "result", "Result": {"Status": "Success"}}), "returncode": returncode}
+    assert compat.adapt_response(
+        compat.LEGACY_SEND_JSON, result, request={"action": "setParameters"}) is result
+
+
+@pytest.mark.parametrize("request_", [None, {}, {"action": "unknown"}])
+def test_generic_json_reply_requires_request_context(request_):
+    result = {"output": 'status: 0\n{"action":"result","Result":{"Status":"Success"}}',
+              "returncode": 0}
+    adapted = compat.adapt_response(compat.LEGACY_SEND_JSON, result, request=request_)
+    assert adapted["returncode"] == 1
+    assert "invalid JSON HAL response" in adapted["output"]
+
+
+def test_generic_json_read_checks_schema_type(monkeypatch):
+    from types import SimpleNamespace
+    module = sys.modules[__name__]
+    name = PREFIX + "Alias"
+    case = SimpleNamespace(parameters={"action": "getParameters", "name": name})
+    monkeypatch.setattr(module, "INVENTORY", [{"name": "Alias", "type": "string"}])
+    monkeypatch.setattr(module, "run", lambda *args, **kwargs: {
+        "returncode": 0, "output": "status: 0\n" + json.dumps({
+            "action": "getParametersResponse",
+            "params": [{"name": name, "type": "boolean", "value": True}]})})
+    with pytest.raises(AssertionError, match="type differs from schema"):
+        _run_json_case(None, case, 0)
+
+
+def test_telcovoice_autotools_dml_defaults_on_and_is_feature_gated():
+    """Default builds include DML; explicit reduced builds omit its handlers."""
+    source = _host_source("configure.ac")
     assert "AC_ARG_ENABLE([dml]" in source
-    assert "[], [enable_dml=no])" in source
+    assert "[], [enable_dml=yes])" in source
+    assert "AS_HELP_STRING([--disable-dml]" in source
+    assert "AS_CASE([$enable_dml], [yes|no]" in source
     assert 'AS_IF([test "$enable_dml" = yes]' in source
     assert "TELCOVOICE_SERVER_DEFINITIONS=-DTELCOVOICE_VL_WITH_DML" in source
-    dispatcher = (
-        ROOT / "components/telcovoice/dispatcher/src/telcovoicehal_apis.c"
-    ).read_text()
+    dispatcher = _host_source("dispatcher/src/telcovoicehal_apis.c")
     registry = dispatcher.split("static const struct api_entry api_entries[] = {", 1)[1]
     dml_entries = registry.split("#ifdef TELCOVOICE_VL_WITH_DML", 1)[1].split("#endif", 1)[0]
     for name in ("addCallCtrlOutMap", "addCallCtrlNumberingPlan", "setLinkUp"):
@@ -3364,7 +4170,7 @@ def test_telcovoice_autotools_dml_is_explicit_and_feature_gated():
 
 def test_telcovoice_autotools_requires_real_dml_dependencies():
     """Source-level guard: DML remains linked to the real SDK, not a stub."""
-    source = (ROOT / "components/telcovoice/configure.ac").read_text()
+    source = _host_source("configure.ac")
     for dependency in (
         "telcovoicemgr_dml_hal.h", "vts_find_library telcovoicemgr_hal",
         "vts_find_library ccsp_common",
@@ -3374,7 +4180,7 @@ def test_telcovoice_autotools_requires_real_dml_dependencies():
     for dependency in ("TELCOVOICE_DML_HAL_LIBRARY", "TELCOVOICE_CCSP_COMMON_LIBRARY"):
         assert f'vts_require_library "${dependency}" {dependency}' in source
         assert f'vts_quote "${dependency}"' in source
-    makefile = (ROOT / "components/telcovoice/Makefile.am").read_text()
+    makefile = _host_source("Makefile.am")
     assert "dispatcher/src/telcovoicehal_apis.c" in makefile
     assert "$(TELCOVOICE_CPPFLAGS)" in makefile
     assert "-DVL_SERVER $(TELCOVOICE_SERVER_DEFINITIONS)" in makefile
@@ -3382,7 +4188,7 @@ def test_telcovoice_autotools_requires_real_dml_dependencies():
 
 
 def test_telcovoice_dispatcher_registry_has_one_handler_per_api():
-    source = (ROOT / "components/telcovoice/dispatcher/src/telcovoicehal_apis.c").read_text()
+    source = _host_source("dispatcher/src/telcovoicehal_apis.c")
     registry = source.split("static const struct api_entry api_entries[] = {", 1)[1].split("};", 1)[0]
     entries = re.findall(r'\{"(\w+)", (call_\w+)\}', registry)
     expected = {
@@ -3414,7 +4220,7 @@ def test_telcovoice_dispatcher_registry_has_one_handler_per_api():
 ])
 def test_telcovoice_parameter_handlers_validate_before_transport(
         api, request_action, reply_action, writing):
-    source = (ROOT / "components/telcovoice/dispatcher/src/telcovoicehal_apis.c").read_text()
+    source = _host_source("dispatcher/src/telcovoicehal_apis.c")
     handler = source.split(f"static int call_{api}(", 1)[1].split("\nstatic int ", 1)[0]
     assert f"!valid_params(params, {writing})" in handler
     invocation = f'request_reply("{request_action}", "{reply_action}"'
@@ -3430,7 +4236,7 @@ def test_telcovoice_parameter_handlers_validate_before_transport(
      "DML_CALLCONTROL_NUMBERINGPLAN_LIST_T"),
 ])
 def test_telcovoice_list_builder_handlers_call_their_own_sdk_function(api, sdk_function, list_type):
-    source = (ROOT / "components/telcovoice/dispatcher/src/telcovoicehal_apis.c").read_text()
+    source = _host_source("dispatcher/src/telcovoicehal_apis.c")
     handler = source.split(f"static int call_{api}(", 1)[1].split("\n}", 1)[0]
     assert f"{list_type} list;" in handler
     assert f"handle = {sdk_function}(" in handler
@@ -3438,8 +4244,297 @@ def test_telcovoice_list_builder_handlers_call_their_own_sdk_function(api, sdk_f
     assert "list_builder_result(handle, instance, out, cap)" in handler
 
 
+@pytest.fixture(scope="module")
+def get_parameters_dispatcher_host(tmp_path_factory):
+    """Exercise production validation without an SDK, network, or DUT."""
+    source = _host_source("dispatcher/src/telcovoicehal_apis.c")
+    sections = []
+    for start, end in (
+        ("static int message(", "\nstatic int invalid("),
+        ("static const char *string_field(", "\nstatic void record_event("),
+        ("static int read_reply_failure(", "\nstatic int call_setParameters("),
+    ):
+        sections.append(start + source.split(start, 1)[1].split(end, 1)[0])
+    harness = r"""
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+enum { VL_OK, VL_INVALID_REQUEST, VL_HAL_ERROR };
+enum { json_type_null, json_type_boolean, json_type_int, json_type_double,
+       json_type_string, json_type_object, json_type_array };
+#define JSON_C_TO_STRING_PLAIN 0
+typedef struct json_object {
+    int type;
+    size_t count;
+    const char *text;
+    const char *keys[5];
+    struct json_object *items[5];
+} json_object;
+static int json_object_is_type(json_object *o, int t) { return o && o->type == t; }
+static int json_object_object_length(json_object *o) { return (int)o->count; }
+static int json_object_object_get_ex(json_object *o, const char *k, json_object **v)
+{
+    if (!o || o->type != json_type_object) return 0;
+    for (size_t i = 0; i < o->count; ++i)
+        if (!strcmp(o->keys[i], k)) { *v = o->items[i]; return 1; }
+    return 0;
+}
+static const char *json_object_get_string(json_object *o) { return o->text; }
+static int json_object_get_string_len(json_object *o) { return (int)strlen(o->text); }
+static size_t json_object_array_length(json_object *o) { return o->count; }
+static json_object *json_object_array_get_idx(json_object *o, size_t i)
+{ assert(i < o->count); return o->items[i]; }
+static const char *json_object_to_json_string_ext(json_object *o, int flags)
+{ (void)flags; return o->text; }
+static int released, sent, exchange_rc, request_valid = 1;
+static json_object *mock_reply;
+static void json_object_put(json_object *o) { assert(o == mock_reply); ++released; }
+static int valid_params(json_object *p, int writing)
+{ assert(p && !writing); return request_valid; }
+static int request_reply(const char *action, const char *expected, json_object *p,
+                         json_object **reply, char *out, size_t cap)
+{
+    assert(!strcmp(action, "getParameters"));
+    assert(!strcmp(expected, "getParametersResponse"));
+    assert(p->count);
+    ++sent;
+    *reply = mock_reply;
+    if (exchange_rc) snprintf(out, cap, "original transport/vendor failure");
+    return exchange_rc;
+}
+"""
+    main = r"""
+int main(int argc, char **argv)
+{
+    assert(argc == 4);
+    int scenario = atoi(argv[1]);
+    json_object a = {.type=json_type_string, .text="Device.Services.Test.A"};
+    json_object b = {.type=json_type_string, .text="Device.Services.Test.B"};
+    json_object subtree = {.type=json_type_string, .text="Device.Services.Test."};
+    json_object other = {.type=json_type_string, .text="Device.Services.TestOther.A"};
+    json_object value = {.type=json_type_boolean, .text="false"};
+    json_object qa = {.type=json_type_object, .count=1, .keys={"name"}, .items={&a}};
+    json_object qb = {.type=json_type_object, .count=1, .keys={"name"}, .items={&b}};
+    json_object requests = {.type=json_type_array, .count=1, .items={&qa}};
+    json_object args = {.type=json_type_object, .count=1,
+                       .keys={"params"}, .items={&requests}};
+    json_object ea = {.type=json_type_object, .count=2,
+                     .keys={"name", "value"}, .items={&a, &value}};
+    json_object eb = {.type=json_type_object, .count=2,
+                     .keys={"name", "value"}, .items={&b, &value}};
+    json_object params = {.type=json_type_array, .count=1, .items={&ea}};
+    json_object reply = {.type=json_type_object, .count=1,
+                        .keys={"params"}, .items={&params},
+                        .text="sensitive reply"};
+    mock_reply = &reply;
+    switch (scenario) {
+    case 0: break;
+    case 1: value.type = json_type_int; value.text = "0"; break;
+    case 2: value.type = json_type_string; value.text = ""; break;
+    case 3: params.count = 0; break;
+    case 4: reply.count = 0; break;
+    case 5: params.type = json_type_object; break;
+    case 6: ea.items[0] = &b; break;
+    case 7: params.count = 2; params.items[1] = &ea; break;
+    case 8: ea.count = 1; break;
+    case 9: ea.items[1] = NULL; break;
+    case 10: value.type = json_type_null; break;
+    case 11: value.type = json_type_object; break;
+    case 12: value.type = json_type_array; break;
+    case 13: ea.count = 3; ea.keys[2] = "error"; ea.items[2] = &value; break;
+    case 14: reply.count = 2; reply.keys[1] = "Fault"; reply.items[1] = &value; break;
+    case 15: requests.count = 2; requests.items[1] = &qb; break;
+    case 16:
+        requests.count = 2; requests.items[1] = &qb;
+        params.count = 2; params.items[0] = &eb; params.items[1] = &ea; break;
+    case 17: qa.items[0] = &subtree; params.count = 2; params.items[1] = &eb; break;
+    case 18: qa.items[0] = &subtree; params.count = 0; break;
+    case 19: qa.items[0] = &subtree; requests.count = 2; requests.items[1] = &qb; break;
+    case 20: exchange_rc = VL_HAL_ERROR; break;
+    case 21: exchange_rc = VL_HAL_ERROR; mock_reply = NULL; break;
+    case 22: params.items[0] = &value; break;
+    case 23: ea.keys[0] = "other"; break;
+    case 24: ea.items[0] = &value; break;
+    case 25: mock_reply = NULL; break;
+    case 26: reply.type = json_type_array; break;
+    case 27: qa.items[0] = &subtree; ea.items[0] = &other; break;
+    case 28: request_valid = 0; break;
+    case 29: params.count = 0; break;
+    case 30: reply.items[0] = NULL; break;
+    case 31: value.type = json_type_double; value.text = "1.5"; break;
+    case 32: params.items[0] = NULL; break;
+    case 33: ea.count = 3; ea.keys[2] = "Fault"; ea.items[2] = NULL; break;
+    default: assert(0);
+    }
+    char out[1025];
+    memset(out, 'Q', sizeof out);
+    size_t cap = scenario == 29 ? 48 : sizeof out - 1;
+    int rc = call_getParameters(&args, out, cap);
+    assert(rc == atoi(argv[2]));
+    assert(out[cap] == 'Q');
+    assert(memchr(out, '\0', cap));
+    assert(strstr(out, argv[3]));
+    assert(sent == (request_valid ? 1 : 0));
+    assert(released == (request_valid && mock_reply ? 1 : 0));
+    if (rc == VL_OK) {
+        char expected[1024];
+        snprintf(expected, sizeof expected, "status: 0\n%s\n", reply.text);
+        assert(!strcmp(out, expected));
+    } else if (exchange_rc) {
+        assert(!strcmp(out, "original transport/vendor failure"));
+    } else {
+        assert(!strstr(out, "sensitive reply"));
+        assert(!strstr(out, "false"));
+    }
+    puts(out);
+    return 0;
+}
+"""
+    directory = tmp_path_factory.mktemp("get-parameters-dispatcher")
+    c_file = directory / "read_validation.c"
+    executable = directory / "read_validation"
+    c_file.write_text(harness + "\n".join(sections) + main)
+    _run_host_compiler(["cc", "-std=c99", "-Wall", "-Wextra", "-Werror",
+                        str(c_file), "-o", str(executable)])
+    return executable
+
+
+@pytest.mark.parametrize("scenario, code, diagnostic", [
+    (0, 0, "status: 0"), (1, 0, "status: 0"), (2, 0, "status: 0"),
+    (3, 2, "requested parameter absent"), (4, 2, "params is missing"),
+    (5, 2, "not an array"), (6, 2, "unrequested name"),
+    (7, 2, "duplicate parameter"), (8, 2, "no non-null scalar value"),
+    (9, 2, "no non-null scalar value"), (10, 2, "no non-null scalar value"),
+    (11, 2, "no non-null scalar value"), (12, 2, "no non-null scalar value"),
+    (13, 2, "parameter carries an explicit fault"),
+    (14, 2, "HAL reply carries an explicit fault"),
+    (15, 2, "requested: Device.Services.Test.B"),
+    (16, 0, "status: 0"), (17, 0, "status: 0"), (18, 0, "status: 0"),
+    (19, 2, "requested: Device.Services.Test.B"),
+    (20, 2, "original transport/vendor failure"),
+    (21, 2, "original transport/vendor failure"),
+    (22, 2, "no valid name"), (23, 2, "no valid name"),
+    (24, 2, "no valid name"), (25, 2, "reply is not an object"),
+    (26, 2, "reply is not an object"), (27, 2, "unrequested name"),
+    (28, 1, "invalid params array"), (29, 2, "response too large"),
+    (30, 2, "not an array"), (31, 0, "status: 0"), (32, 2, "no valid name"),
+    (33, 2, "parameter carries an explicit fault"),
+])
+def test_get_parameters_dispatcher_validation_compiled(
+        get_parameters_dispatcher_host, scenario, code, diagnostic):
+    result = subprocess.run(
+        [str(get_parameters_dispatcher_host), str(scenario), str(code), diagnostic],
+        capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert diagnostic in result.stdout
+
+
+def test_list_builder_dispatcher_null_boundary_compiled(tmp_path):
+    """Exercise actual handlers without the SDK, transport, persistence or DUT."""
+    source = _host_source("dispatcher/src/telcovoicehal_apis.c")
+    message_source = "static int message(" + source.split(
+        "static int message(", 1)[1].split("\nstatic int invalid(", 1)[0]
+    handlers = "static int live_flag(" + source.split(
+        "static int live_flag(", 1)[1].split("\nstatic int call_setLinkUp(", 1)[0]
+    harness = r"""
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+enum { VL_OK, VL_INVALID_REQUEST, VL_HAL_ERROR };
+enum { json_type_null, json_type_boolean };
+typedef struct { int flags[3]; int type; } json_object;
+static int json_object_object_length(json_object *obj) { (void)obj; return 3; }
+static int json_object_object_get_ex(json_object *obj, const char *key, json_object **v)
+{
+    static json_object value;
+    int index = !strcmp(key, "service") ? 0 : !strcmp(key, "instance") ? 1 : 2;
+    value.type = obj->flags[index] ? json_type_boolean : json_type_null;
+    *v = &value;
+    return 1;
+}
+static int json_object_is_type(json_object *v, int type) { return v->type == type; }
+static int json_object_get_boolean(json_object *v) { (void)v; return 1; }
+typedef void *ANSC_HANDLE;
+typedef unsigned long ULONG;
+typedef struct { int unused; } TELCOVOICEMGR_DML_VOICESERVICE;
+typedef struct { int unused; } DML_CALLCONTROL_OUTGOINGMAP_LIST_T;
+typedef struct { int unused; } DML_CALLCONTROL_NUMBERINGPLAN_LIST_T;
+static int calls[2], fail_native;
+static ANSC_HANDLE native_call(int index, void *service, ULONG *instance, void *list)
+{
+    assert(service && instance && list);
+    ++calls[index];
+    *instance = 42;
+    return fail_native ? NULL : malloc(1);
+}
+static ANSC_HANDLE TelcoVoiceMgrHal_AddCallCtrlOutMap(void *s, ULONG *i, void *l)
+{ return native_call(0, s, i, l); }
+static ANSC_HANDLE TelcoVoiceMgrHal_AddCallCtrlNumberingPlan(void *s, ULONG *i, void *l)
+{ return native_call(1, s, i, l); }
+#define AnscFreeMemory free
+"""
+    main = r"""
+int main(void)
+{
+    int (*handlers[])(json_object *, char *, size_t) = {
+        call_addCallCtrlOutMap, call_addCallCtrlNumberingPlan
+    };
+    for (int h = 0; h < 2; ++h) {
+        for (int mask = 0; mask < 8; ++mask) {
+            json_object args = {{mask & 1, mask & 2, mask & 4}, 0};
+            char out[512];
+            calls[0] = calls[1] = 0;
+            int rc = handlers[h](&args, out, sizeof out);
+            if (mask != 7) {
+                assert(rc == VL_INVALID_REQUEST);
+                assert(!strcmp(out, "status: -1\nerror: dispatcher rejected NULL argument\n"
+                                    "reason: native API not called\n"));
+                assert(calls[0] == 0 && calls[1] == 0);
+            } else {
+                assert(rc == VL_OK);
+                assert(strstr(out, "status: 0\ninstance: 42\n"));
+                assert(calls[h] == 1 && calls[1-h] == 0);
+                fail_native = 1;
+                assert(handlers[h](&args, out, sizeof out) == VL_HAL_ERROR);
+                assert(strstr(out, "error: HAL operation failed\n"));
+                assert(calls[h] == 2 && calls[1-h] == 0);
+                fail_native = 0;
+            }
+        }
+    }
+    return 0;
+}
+"""
+    c_file = tmp_path / "list_builder_boundary.c"
+    executable = tmp_path / "list_builder_boundary"
+    c_file.write_text(harness + message_source + handlers + main)
+    _run_host_compiler(["cc", "-std=c99", "-Wall", "-Wextra", "-Werror",
+                        str(c_file), "-o", str(executable)])
+    result = subprocess.run([str(executable)], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("label", ["NULL-service", "NULL-instance", "NULL-list"])
+@pytest.mark.parametrize("error, reason, accepted", [
+    ("dispatcher rejected NULL argument", "native API not called", True),
+    ("HAL operation failed", "native API not called", False),
+    ("dispatcher rejected NULL argument", "connection reset", False),
+])
+def test_list_builder_null_assertions_distinguish_dispatcher(label, error, reason, accepted):
+    from types import SimpleNamespace
+    result = {"output": f"status: -1\nerror: {error}\nreason: {reason}\n", "returncode": 1}
+    case = SimpleNamespace(label=label)
+    if accepted:
+        _check_list_builder(result, case, -1)
+    else:
+        with pytest.raises(AssertionError):
+            _check_list_builder(result, case, -1)
+
+
 def test_telcovoice_delete_probe_preserves_exchange_diagnostics():
-    source = (ROOT / "components/telcovoice/dispatcher/src/telcovoicehal_apis.c").read_text()
+    source = _host_source("dispatcher/src/telcovoicehal_apis.c")
     handler = source.split("static int call_delParam(", 1)[1].split("\n}", 1)[0]
     assert 'request_reply("getParameters", "getParametersResponse"' in handler
     assert "if (rc == VL_OK)" in handler
@@ -3449,6 +4544,146 @@ def test_telcovoice_delete_probe_preserves_exchange_diagnostics():
 
 # --- Response validation regressions -------------------------------------
 # Guard rails that adapt_response never turns a CLI/HAL failure into a pass.
+
+def _smoke_case_fixtures():
+    from types import SimpleNamespace
+    cases = []
+    for api in sorted(CALL_LOG_APIS):
+        key = "ParamName" if api == "TelcoVoiceMgrHal_GetCallLogData" else "param_name"
+        for index, suffix in enumerate(("First", "Second"), 1):
+            name = PREFIX + "CallLog.1.Session.1." + suffix
+            cases.append(SimpleNamespace(
+                api=api, category="valid", parameters={key: name}, expected=0,
+                case_id=index, source="dynamic", reason="", label=name, kind="call"))
+        cases.append(SimpleNamespace(
+            api=api, category="invalid", parameters={}, expected=-1,
+            case_id=1, source="dynamic", reason="", label="NULL-name", kind="call"))
+    return tuple(cases)
+
+
+@pytest.mark.parametrize("raw", [
+    "", "not-json", "null", "{}", "[]", '[""]', "[1]",
+    '["Unknown.Path"]', '["duplicate", "duplicate"]',
+])
+def test_call_log_smoke_rejects_invalid_configuration(raw):
+    with pytest.raises(ValueError):
+        _call_log_smoke_parameters(raw, _smoke_case_fixtures())
+
+
+def test_call_log_smoke_requires_path_in_both_api_profiles():
+    cases = _smoke_case_fixtures()
+    name = PREFIX + "CallLog.1.Session.1.First"
+    with pytest.raises(ValueError, match="not positive schema/profile cases"):
+        _call_log_smoke_parameters(json.dumps([name]), cases[:3])
+
+
+@pytest.mark.parametrize("smoke", [False, True])
+def test_call_log_smoke_selection_keeps_negatives_and_labels_scope(monkeypatch, smoke):
+    module = sys.modules[__name__]
+    cases = _smoke_case_fixtures()
+    name = PREFIX + "CallLog.1.Session.1.First"
+    selected = _call_log_smoke_parameters(json.dumps([name]) if smoke else None, cases)
+    monkeypatch.setattr(module, "CASES", cases)
+    monkeypatch.setattr(module, "CALL_LOG_SMOKE_PARAMETERS", selected)
+    params = list(_params())
+    assert len(params) == (4 if smoke else 6)
+    assert sum(p.values[0].category == "invalid" for p in params) == 2
+    assert all(p.id.startswith("call-log-smoke-") == smoke for p in params)
+    assert all(not any(mark.name == "skip" for mark in p.marks) for p in params)
+    if smoke:
+        assert all(
+            name in p.values[0].parameters.values()
+            for p in params if p.values[0].category == "valid")
+
+
+def test_call_log_smoke_uses_exact_path_without_discovery(monkeypatch):
+    module = sys.modules[__name__]
+    case = _smoke_case_fixtures()[0]
+    name = next(iter(case.parameters.values()))
+    monkeypatch.setattr(module, "CALL_LOG_SMOKE_PARAMETERS", frozenset([name]))
+    monkeypatch.setattr(module, "OPTIONS", {})
+
+    def unexpected_run(*args, **kwargs):
+        pytest.fail("Smoke preparation must not discover or substitute session indexes")
+
+    monkeypatch.setattr(module, "run", unexpected_run)
+    result = _require_call_log_session(object(), case, 0)
+    assert result == case.parameters
+    assert result is not case.parameters
+    monkeypatch.setattr(module, "OPTIONS", {"call_log_parameters": {case.api: name}})
+    with pytest.raises(AssertionError, match="overrides"):
+        _require_call_log_session(object(), case, 0)
+    monkeypatch.setattr(module, "OPTIONS", {})
+    monkeypatch.setattr(module, "CALL_LOG_SMOKE_PARAMETERS", frozenset())
+    with pytest.raises(AssertionError, match="Unselected"):
+        _require_call_log_session(object(), case, 0)
+
+
+@pytest.mark.parametrize("key", ["ParamName", "param_name"])
+@pytest.mark.parametrize("kind, value", [
+    ("bool", False), ("int", -1), ("uint", 0), ("string", ""),
+])
+def test_call_log_final_reply_validates_schema_scalar(monkeypatch, key, kind, value):
+    relative = "CallLog.1.Session.1.TestLeaf"
+    monkeypatch.setattr(sys.modules[__name__], "INVENTORY",
+                        [{"name": relative, "type": kind}])
+    name = PREFIX + relative
+    raw = json.dumps({"action": "getParametersResponse", "params": [
+        {"name": name, "type": TYPED[kind][2], "value": value}]})
+    result = {"returncode": 0, "output": "status: 0\n", "raw_output": raw}
+    _check_call_log_reply(result, {key: name}, 0)
+
+
+@pytest.mark.parametrize("fault", [
+    "empty", "wrong-name", "wrong-type", "missing-type", "missing-value",
+    "null-value", "bool-as-int", "negative-uint", "overflow", "duplicate",
+    "missing-json", "wrong-action", "vendor-error", "unknown-schema",
+])
+def test_call_log_final_reply_rejects_invalid_success(monkeypatch, fault):
+    relative = "CallLog.1.Session.1.TestLeaf"
+    name = PREFIX + relative
+    monkeypatch.setattr(sys.modules[__name__], "INVENTORY",
+                        [] if fault == "unknown-schema" else
+                        [{"name": relative, "type": "uint"}])
+    entry = {"name": name, "type": "unsignedInt", "value": 1}
+    document = {"action": "getParametersResponse", "params": [entry]}
+    if fault == "empty":
+        document["params"] = []
+    elif fault == "wrong-name":
+        entry["name"] = name + "Other"
+    elif fault == "wrong-type":
+        entry.update(type="string", value="1")
+    elif fault in ("missing-type", "missing-value"):
+        entry.pop(fault.removeprefix("missing-"))
+    elif fault == "null-value":
+        entry["value"] = None
+    elif fault == "bool-as-int":
+        entry["value"] = True
+    elif fault == "negative-uint":
+        entry["value"] = -1
+    elif fault == "overflow":
+        entry["value"] = 2 ** 32
+    elif fault == "duplicate":
+        document["params"].append(dict(entry))
+    elif fault == "wrong-action":
+        document["action"] = "getSchemaResponse"
+    elif fault == "vendor-error":
+        document["error"] = "backend failure"
+    raw = "status: 0\n" if fault == "missing-json" else json.dumps(document)
+    result = {"returncode": 0, "output": "status: 0\n", "raw_output": raw}
+    with pytest.raises(AssertionError):
+        _check_call_log_reply(result, {"ParamName": name}, 0)
+
+
+def test_call_log_negative_reply_keeps_existing_contract():
+    _check_call_log_reply(
+        {"returncode": 1, "output": "status: -1\nerror: HAL operation failed\n"},
+        {}, -1,
+    )
+    with pytest.raises(AssertionError):
+        _check_call_log_reply(
+            {"returncode": 0, "output": "status: 0\n"}, {}, -1)
+
 
 _REGRESSION_APIS = [compat.LEGACY_GET, compat.LEGACY_GET_VOICE_SERVICES, compat.LEGACY_SET]
 
@@ -3574,15 +4809,94 @@ REQUEST, RESPONSE = 3, 4
 MAX_REQUEST, MAX_RESPONSE = 8192, 1024 * 1024
 
 
+def _require_host_sources(*relative):
+    paths = [_C_SOURCES / name for name in relative]
+    missing = [str(path) for path in paths if not path.is_file()]
+    if missing:
+        pytest.fail(
+            "Missing host test sources:\n" + "\n".join(missing)
+            + "\nUse a complete checkout with tests and components from the same revision; "
+            "DUT API support does not determine this host check.", pytrace=False)
+    return paths
+
+
+def _host_source(relative):
+    path, = _require_host_sources(relative)
+    return path.read_text()
+
+
+def _run_host_compiler(command):
+    sources = [arg for arg in command if arg.endswith(".c")]
+    _require_host_sources(*sources)
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired as exc:
+        pytest.fail(
+            f"Host compiler timed out after {exc.timeout}s: {shlex.join(command)}\n"
+            f"stdout:\n{exc.stdout or ''}\nstderr:\n{exc.stderr or ''}", pytrace=False)
+    except OSError as exc:
+        pytest.fail(
+            f"Cannot execute host compiler: {shlex.join(command)}\n{exc}\n"
+            "Check the host C toolchain and PATH.", pytrace=False)
+    if result.returncode:
+        pytest.fail(
+            f"Host compiler exited {result.returncode}: {shlex.join(command)}\n"
+            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}", pytrace=False)
+    return result
+
+
+def test_host_source_preflight_reports_all_missing_files(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys.modules[__name__], "_C_SOURCES", tmp_path)
+    with pytest.raises(pytest.fail.Exception) as failure:
+        _require_host_sources("configure.ac", "dispatcher/src/missing.c")
+    message = str(failure.value)
+    assert str(tmp_path / "configure.ac") in message
+    assert str(tmp_path / "dispatcher/src/missing.c") in message
+    assert "same revision" in message
+
+
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_host_compiler_preserves_diagnostics(monkeypatch, returncode):
+    result = subprocess.CompletedProcess(["cc"], returncode, "compiler output", "compiler error")
+
+    def compile_(command, **kwargs):
+        assert command == ["cc"]
+        assert kwargs == {"capture_output": True, "text": True, "timeout": 60}
+        return result
+
+    monkeypatch.setattr(subprocess, "run", compile_)
+    if returncode == 0:
+        assert _run_host_compiler(["cc"]) is result
+    else:
+        with pytest.raises(pytest.fail.Exception) as failure:
+            _run_host_compiler(["cc"])
+        assert "exited 1: cc" in str(failure.value)
+        assert "compiler output" in str(failure.value)
+        assert "compiler error" in str(failure.value)
+
+
+@pytest.mark.parametrize("error, expected", [
+    (FileNotFoundError("missing cc"), "Check the host C toolchain and PATH"),
+    (subprocess.TimeoutExpired(["cc"], 60, output=b"partial", stderr=b"diagnostic"),
+     "timed out after 60s"),
+])
+def test_host_compiler_execution_errors_are_actionable(monkeypatch, error, expected):
+    def compile_(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(subprocess, "run", compile_)
+    with pytest.raises(pytest.fail.Exception, match=expected):
+        _run_host_compiler(["cc"])
+
+
 @pytest.fixture(scope="module")
 def transport(tmp_path_factory):
     library = tmp_path_factory.mktemp("telcovoice-transport") / "transport.so"
-    subprocess.run(
+    _run_host_compiler(
         ["cc", "-std=c99", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
          "-I" + str(_C_SOURCES / "cli"),
          "-I" + str(_C_SOURCES / "dispatcher/include"),
-         str(_C_SOURCES / "dispatcher/src/vl_transport.c"), "-o", str(library)],
-        check=True, capture_output=True, text=True)
+         str(_C_SOURCES / "dispatcher/src/vl_transport.c"), "-o", str(library)])
     lib = ctypes.CDLL(str(library), use_errno=True)
     lib.vl_send_frame.argtypes = [
         ctypes.c_int, ctypes.c_uint32, ctypes.c_uint32,
@@ -3639,24 +4953,22 @@ def test_receive_rejects_oversized_header_before_ack(transport, kind, length, ca
 
 
 def test_cli_and_server_compile():
-    subprocess.run(
+    _run_host_compiler(
         ["cc", "-std=c99", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
          "-I" + str(_C_SOURCES / "cli"),
          "-I" + str(_C_SOURCES / "dispatcher/include"),
          str(_C_SOURCES / "cli/telcovoice_vl_cli.c"),
-         str(_C_SOURCES / "dispatcher/src/vl_server.c")],
-        check=True, capture_output=True, text=True)
+         str(_C_SOURCES / "dispatcher/src/vl_server.c")])
 
 
 def test_compiled_cli_receives_large_response(tmp_path):
     cli = tmp_path / "telcovoice_cli"
-    subprocess.run(
+    _run_host_compiler(
         ["cc", "-std=c99", "-Wall", "-Wextra", "-Werror",
          "-I" + str(_C_SOURCES / "cli"),
          "-I" + str(_C_SOURCES / "dispatcher/include"),
          str(_C_SOURCES / "cli/telcovoice_vl_cli.c"),
-         str(_C_SOURCES / "dispatcher/src/vl_transport.c"), "-o", str(cli)],
-        check=True, capture_output=True, text=True)
+         str(_C_SOURCES / "dispatcher/src/vl_transport.c"), "-o", str(cli)])
     # Keep the Unix socket path independent of pytest's potentially long path.
     with tempfile.TemporaryDirectory(prefix="tv-cli-") as directory:
         path = directory + "/vl.sock"
@@ -3735,7 +5047,7 @@ def test_call_log_prerequisite_regression(monkeypatch, scenario):
         document["params"][0]["value"] = scenario[2]
     elif mode == "empty":
         document["params"] = []
-        error = pytest.skip.Exception
+        error = AssertionError
     elif mode == "malformed":
         document["params"] = [
             None, [{"name": name}],
@@ -3762,12 +5074,13 @@ def test_call_log_prerequisite_regression(monkeypatch, scenario):
         expected_calls = 2
     elif mode == "empty-discovery":
         document["params"] = []
-        error = pytest.skip.Exception
+        error = AssertionError
+        expected_calls = 2
     elif mode == "different-leaf":
         document["params"][0]["name"] = name.replace(
             "PacketsReceived", "ReceiveInterarrivalJitter")
-        error = pytest.skip.Exception
-        expected_calls = 3
+        error = AssertionError
+        expected_calls = 4
     elif mode == "malformed-discovery":
         document["params"] = [
             None, [None], [{"name": name}],
@@ -3788,8 +5101,12 @@ def test_call_log_prerequisite_regression(monkeypatch, scenario):
 
     def fake_run(*args, **kwargs):
         calls.append((args, kwargs))
+        reply = document
+        if mode == "different-leaf" and json.loads(
+                kwargs["parameters_json"])["params"][0]["name"] == parameters[key]:
+            reply = {**document, "params": []}
         return {
-            "output": f"status: {status}\n" + json.dumps(document),
+            "output": f"status: {status}\n" + json.dumps(reply),
             "returncode": 0 if status == 0 else 1,
         }
 
@@ -3822,6 +5139,7 @@ def test_call_log_prerequisite_regression(monkeypatch, scenario):
 
 @pytest.mark.parametrize("outcome", [
     "success", "empty", "error", "malformed", "duplicate", "wrong-subtree",
+    "negative-count", "boolean-count", "string-count", "missing-count",
 ])
 @pytest.mark.parametrize("name_key", ["ParamName", "param_name"])
 def test_call_log_recursive_discovery(monkeypatch, outcome, name_key):
@@ -3843,8 +5161,13 @@ def test_call_log_recursive_discovery(monkeypatch, outcome, name_key):
         leaf: [{"name": leaf, "value": 0}],
     }
     session_query = root + "2.Session."
-    if outcome == "empty":
+    bad_counts = {"negative-count": -1, "boolean-count": True,
+                  "string-count": "1", "missing-count": None}
+    if outcome in bad_counts:
+        replies[root][0]["value"] = bad_counts[outcome]
+    elif outcome == "empty":
         replies[session_query] = []
+        replies[original[name_key]] = []
     elif outcome == "malformed":
         replies[session_query] = [{"name": root + "2.Session.7.Alias"}]
     elif outcome == "duplicate":
@@ -3875,11 +5198,223 @@ def test_call_log_recursive_discovery(monkeypatch, outcome, name_key):
         assert _require_call_log_session(None, case, 0) == {name_key: leaf}
         assert queries[-1] == leaf
     else:
-        exception = pytest.skip.Exception if outcome == "empty" else AssertionError
-        with pytest.raises(exception):
+        with pytest.raises(AssertionError) as failure:
             _require_call_log_session(None, case, 0)
+        if outcome == "empty":
+            assert "Call-log exact-read validation failed" in str(failure.value)
+            assert root + "2.SessionNumberOfEntries" in str(failure.value)
+            assert json.dumps({root + "2.SessionNumberOfEntries": 1}) in str(failure.value)
+        elif outcome in bad_counts:
+            assert "Invalid session count" in str(failure.value)
     assert case.parameters == original
-    assert queries[:2] == [root, session_query]
+    assert queries[:2] == ([root] if outcome in bad_counts else [root, session_query])
+
+
+@pytest.mark.parametrize("kind,value,converted", [
+    ("boolean", "true", True), ("int", "-1", -1),
+    ("unsignedInt", "7", 7), ("string", "", ""),
+])
+def test_send_json_scalar_write_translation(component, kind, value, converted):
+    request = {"action": "setParameters", "name": PREFIX + "Alias",
+               "type": kind, "value": value}
+    cmd = compat.build_command(component, compat.LEGACY_SEND_JSON, parameters=request)
+    assert "--api=setParameters" in _args(cmd)
+    assert _json_arg(cmd) == {
+        "params": [{"name": request["name"], "type": kind, "value": converted}]}
+
+
+@pytest.mark.parametrize("approved,failure", [
+    (True, None), (True, "write"), (True, "readback"),
+    (True, "read-error"), (False, None),
+])
+def test_json_write_restores_and_requires_approval(monkeypatch, approved, failure):
+    from types import SimpleNamespace
+
+    module = sys.modules[__name__]
+    name = PREFIX + "Alias"
+    case = SimpleNamespace(
+        api=compat.LEGACY_SEND_JSON, identity="json-write", kind="write",
+        dm_type="string", parameters={"action": "setParameters", "name": name,
+                                     "type": "string", "value": "probe"})
+    monkeypatch.setattr(module, "INVENTORY", [{"name": "Alias", "type": "string"}])
+    monkeypatch.setattr(module, "CONFIRMED_WRITABLE_PARAMETERS", {name})
+    monkeypatch.setattr(module, "_APPROVED_WRITES", {name} if approved else set())
+    reads, calls = [], []
+
+    def read(*args):
+        reads.append(args)
+        if len(reads) == 2 and failure != "write":
+            if failure == "read-error":
+                raise AssertionError("readback failed")
+            return "original" if failure == "readback" else "probe"
+        return "original"
+
+    def invoke(environment, api, parameters):
+        calls.append((api, parameters))
+        if failure == "write" and api == compat.LEGACY_SEND_JSON:
+            return {"returncode": 1, "output": "status: -1\nerror: HAL operation failed\n"}
+        return {"returncode": 0, "output": "status: 0\n"}
+
+    monkeypatch.setattr(module, "_read", read)
+    monkeypatch.setattr(module, "_invoke", invoke)
+    if not approved:
+        with pytest.raises(pytest.skip.Exception):
+            _run_json_case(None, case, 0)
+        assert not reads and not calls
+    else:
+        if failure:
+            with pytest.raises(AssertionError):
+                _run_json_case(None, case, 0)
+        else:
+            _run_json_case(None, case, 0)
+        assert len(reads) == (2 if failure == "write" else 3)
+        assert calls == [
+            (compat.LEGACY_SEND_JSON, case.parameters),
+            (SET + "String", {"HalName": name, "sValue": "original"}),
+        ]
+
+
+@pytest.mark.parametrize("dm_type,kind,value,observed,original", [
+    ("bool", "boolean", "false", "false", "true"),
+    ("int", "int", "-7", "-7", "1"),
+    ("uint", "unsignedInt", "7", "7", "1"),
+    ("string", "string", "", "", "original"),
+])
+def test_json_write_readback_uses_typed_value(
+        monkeypatch, dm_type, kind, value, observed, original):
+    from types import SimpleNamespace
+    module = sys.modules[__name__]
+    name = PREFIX + "TestValue"
+    case = SimpleNamespace(
+        api=compat.LEGACY_SEND_JSON, identity="typed-json-write", kind="write",
+        dm_type=dm_type, parameters={"action": "setParameters", "name": name,
+                                     "type": kind, "value": value})
+    monkeypatch.setattr(module, "INVENTORY", [{"name": "TestValue", "type": dm_type}])
+    monkeypatch.setattr(module, "CONFIRMED_WRITABLE_PARAMETERS", {name})
+    monkeypatch.setattr(module, "_APPROVED_WRITES", {name})
+    observations = iter([original, observed, original])
+    events = []
+
+    def read(environment, target, type_):
+        assert (target, type_) == (name, dm_type)
+        events.append("read")
+        return next(observations)
+
+    def invoke(environment, api, parameters):
+        events.append(api)
+        return {"returncode": 0, "output": "status: 0\n"}
+
+    monkeypatch.setattr(module, "_read", read)
+    monkeypatch.setattr(module, "_invoke", invoke)
+    _run_json_case(None, case, 0)
+    assert events == ["read", compat.LEGACY_SEND_JSON, "read", TYPED[dm_type][0], "read"]
+
+
+@pytest.mark.parametrize("eligible", [True, False])
+def test_generated_json_write_has_reversible_target(monkeypatch, eligible):
+    module = sys.modules[__name__]
+    row = {"name": "Alias", "type": "string", "observed": "offline-original"}
+    monkeypatch.setattr(module, "SETTER_INVENTORY", (row,) if eligible else ())
+    monkeypatch.setattr(module, "INVENTORY", (row,))
+    monkeypatch.setattr(module, "CONFIRMED_WRITABLE_PARAMETERS",
+                        {PREFIX + row["name"]} if eligible else set())
+    cases = [case for case in _build_cases() if case.api == compat.LEGACY_SEND_JSON
+             and case.parameters.get("action") == compat.GENERIC_SET]
+    assert cases
+    for case in cases:
+        if not eligible:
+            assert case.reason == "JSON write requires a readable/writable non-action scalar target"
+            continue
+        assert not case.reason
+        assert case.kind == "write"
+        assert _write_target(case) in CONFIRMED_WRITABLE_PARAMETERS
+        assert _write_target(case) not in ACTION_PARAMETERS
+        assert _write_target(case) in {PREFIX + row["name"] for row in INVENTORY}
+
+
+@pytest.mark.parametrize("unsafe", ["action", "unconfirmed", "unreadable"])
+def test_json_write_unsafe_target_never_executes(monkeypatch, unsafe):
+    from types import SimpleNamespace
+
+    name = next(iter(ACTION_PARAMETERS)) if unsafe == "action" else PREFIX + "Alias"
+    case = SimpleNamespace(parameters={"action": "setParameters", "name": name})
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "CONFIRMED_WRITABLE_PARAMETERS",
+                        set() if unsafe == "unconfirmed" else {name})
+    monkeypatch.setattr(module, "INVENTORY", [])
+    calls = []
+    monkeypatch.setattr(module, "_invoke", lambda *args: calls.append(args))
+    monkeypatch.setattr(module, "_read", lambda *args: calls.append(args))
+    with pytest.raises(AssertionError):
+        _run_json_case(None, case, 0)
+    assert not calls
+
+
+def test_send_json_write_requires_deployed_operation(component, monkeypatch):
+    monkeypatch.setitem(component.options, "deployed_apis", {"getParameters"})
+    with pytest.raises(compat.UnsupportedByDeployedVL, match="lists no setParameters"):
+        compat.build_command(component, compat.LEGACY_SEND_JSON, parameters={
+            "action": "setParameters", "name": PREFIX + "Alias",
+            "type": "string", "value": "probe"})
+
+
+@pytest.mark.parametrize("action,write", [
+    ("getParameters", False), ("getSchema", False),
+    ("getActiveSubscriptions", False), ("setParameters", True),
+    ("subscribeEvent", True), ("unknown", True),
+])
+def test_json_action_collection_gate(monkeypatch, action, write):
+    from types import SimpleNamespace
+
+    markers = {"component": pytest.mark.component("telcovoice"),
+               "hal_case": pytest.mark.hal_case(api=compat.LEGACY_SEND_JSON)}
+    added = []
+    item = SimpleNamespace(
+        fixturenames=["raft_env"], get_closest_marker=markers.get, add_marker=added.append,
+        callspec=SimpleNamespace(params={
+            "case": SimpleNamespace(parameters={"action": action})}))
+    component = SimpleNamespace(options={**OPTIONS, "hardware_approved": True,
+                                         "writes_approved": False})
+    monkeypatch.setattr(compat, "get_settings", lambda: SimpleNamespace(
+        components={"telcovoice": component}))
+    compat.pytest_collection_modifyitems(
+        SimpleNamespace(getoption=lambda option: False), [item])
+    assert any(mark.name == "dut_write" for mark in added) is write
+    assert any(mark.name == "skip" for mark in added) is write
+
+
+@pytest.mark.parametrize("outcome", ["value", "empty", "wrong-name", "error"])
+@pytest.mark.parametrize("key", ["ParamName", "param_name"])
+def test_call_log_exact_fallback(monkeypatch, outcome, key):
+    from types import SimpleNamespace
+
+    name = PREFIX + "CallLog.1.Session.1.Source.RTP.ReceiveInterarrivalJitter"
+    root = PREFIX + "CallLog."
+    case = SimpleNamespace(api="GetCallLog", category="valid", parameters={key: name})
+    queries = []
+
+    def fake_run(*args, **kwargs):
+        query = json.loads(kwargs["parameters_json"])["params"][0]["name"]
+        queries.append(query)
+        if query == name and outcome == "error":
+            return {"returncode": 1, "output": "status: -1\nerror: vendor failure\n"}
+        entries = []
+        if query == name and outcome in ("value", "wrong-name"):
+            entries = [{"name": name if outcome == "value" else name + ".Other", "value": 0}]
+        return {"returncode": 0, "output": "status: 0\n" + json.dumps(
+            {"action": "getParametersResponse", "params": entries})}
+
+    monkeypatch.setattr(sys.modules[__name__], "OPTIONS", {})
+    monkeypatch.setattr(sys.modules[__name__], "run", fake_run)
+    if outcome == "value":
+        assert _require_call_log_session(None, case, 0) == {key: name}
+    else:
+        with pytest.raises(AssertionError) as failure:
+            _require_call_log_session(None, case, 0)
+        if outcome == "empty":
+            assert "Call-log exact-read validation failed" in str(failure.value)
+            assert "Advertised session counts: {}" in str(failure.value)
+    assert queries == [root, name]
 
 
 def cli_export_workbook(args):
@@ -4054,16 +5589,36 @@ def main(argv=None):
     ("L1/mta", True),
     ("unit/test_mta_design.py", None),
 ])
-def test_collection_filters_unselected_directories_before_import(relative, ignored):
+def test_collection_filters_unselected_directories_before_import(monkeypatch, relative, ignored):
     from types import SimpleNamespace
     from framework.core import core
 
+    settings = SimpleNamespace(
+        root=ROOT, levels=("L1", "L2", "L3"),
+        components={"telcovoice": object(), "mta": object()},
+    )
+    monkeypatch.setattr(core, "get_settings", lambda: settings)
     config = SimpleNamespace(_hal_selection=core.Selection(
         components=("telcovoice",), levels=("L1",),
         api=None, case_type=None, case_id=None,
     ))
     path = core.get_settings().root / "tests" / relative
     assert core.pytest_ignore_collect(path, config) is ignored
+
+
+def test_collection_leaves_unregistered_directories_to_other_hooks(monkeypatch):
+    from types import SimpleNamespace
+    from framework.core import core
+
+    settings = SimpleNamespace(
+        root=ROOT, levels=("L1", "L2", "L3"), components={"telcovoice": object()},
+    )
+    monkeypatch.setattr(core, "get_settings", lambda: settings)
+    config = SimpleNamespace(_hal_selection=core.Selection(
+        components=("telcovoice",), levels=("L1",),
+        api=None, case_type=None, case_id=None,
+    ))
+    assert core.pytest_ignore_collect(ROOT / "tests/L1/mta", config) is None
 
 
 def _guard_request(*, marked=False, fixtures=()):

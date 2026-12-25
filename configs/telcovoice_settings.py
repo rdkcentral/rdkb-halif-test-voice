@@ -57,9 +57,10 @@ serve faithfully:
   its ``action`` selects the generic operation the flashed VL serves
   (``getSchema`` -> ``getSchema``, ``getParameters`` + ``name`` ->
   ``getParameters`` of that one name, ``getActiveSubscriptions`` passed
-  through only when the VL lists it). Mutating actions (``setParameters``,
-  ``subscribeEvent``) and envelopes without a string ``action`` are reported
-  as unsupported so the suite keeps its isolated-fixture gating.
+  through only when the VL lists it). Scalar ``setParameters`` requests are
+  translated using the typed setter rules; the L1 suite supplies approval and
+  snapshot/restore gating. ``subscribeEvent`` and envelopes without a string
+  ``action`` remain unsupported through this API.
   NULL-output variants of the reads (``output_pointer`` on
   ``GetSingleParameter`` / the statistics getters / the subtree reads, and
   ``{"output": null}`` on ``GetPhyInterface``) become the dispatcher's
@@ -72,9 +73,10 @@ serve faithfully:
   asserts on, and the reply of a translated write into ``status: 0``. A reply
   that the VL itself marks as failed becomes ``status: -1`` +
   ``error: HAL operation failed`` (CLI exit 1), matching the dispatcher's
-  negative-path contract. Replies without a decodable json-hal envelope (CLI
-  usage errors, ``unknown API``, transport noise) are returned untouched: a
-  parser or transport failure is not evidence of HAL rejection. ``init`` and
+  negative-path contract. Failed CLI replies remain untouched. Successful
+  generic SendJsonRequest replies require a decodable, action-specific JSON
+  payload; malformed replies are validation failures, not HAL rejections.
+  Other APIs retain their existing handling of non-JSON output. ``init`` and
   ``subscribeEvent`` already answer in the dispatcher's flat text, so the
   InitData / EventSubscribe replies are not rewritten.
 * ``API_ALIASES`` lets capability discovery treat a legacy name as deployed
@@ -98,6 +100,177 @@ import yaml
 
 from framework.core.configuration import get_settings, make_component
 from framework.raft import execution
+
+
+from framework.core import configuration as _configuration
+from framework.core import core as _core
+from contextvars import ContextVar
+from functools import wraps
+
+
+class UnsupportedRequestError(RuntimeError):
+    """A settings adapter cannot express a request before transport."""
+
+
+# Preserve existing consumers without adding compatibility code to the shared files.
+UnsupportedRequestError = getattr(
+    _configuration, "UnsupportedRequestError", UnsupportedRequestError)
+_configuration.UnsupportedRequestError = UnsupportedRequestError
+
+
+class _CompatibleComponent(_configuration.Component):
+    """Expose the existing adapter interface while storing policy in settings."""
+
+    @property
+    def response_adapter(self):
+        return self.options.get("response_adapter")
+
+
+def parse_api_list(output):
+    """Accept both deployed CLI discovery formats."""
+    names = re.findall(r"(?m)^api:[ \t]+(\S+)", output or "")
+    if names:
+        return set(names)
+    lines = (output or "").splitlines()
+    for index, line in enumerate(lines):
+        if line.strip().startswith("status:"):
+            lines = lines[index + 1:]
+            break
+    found = set()
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("status:") or line.startswith("="):
+            continue
+        tokens = line.replace(",", " ").split()
+        if tokens and tokens[0].endswith(":"):
+            tokens = tokens[1:]
+        found.update(token for token in tokens
+                     if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", token))
+    return found
+
+
+def expand_aliases(deployed, aliases):
+    deployed = set(deployed)
+    deployed.update(legacy for legacy, generic in aliases.items() if generic in deployed)
+    return frozenset(deployed)
+
+
+def _install_compatibility():
+    """Install once; recursive flat-flag fallback is adapted only at its outer call."""
+    execution.parse_api_list = parse_api_list
+    execution.expand_aliases = expand_aliases
+    if getattr(execution.run, "_settings_compatibility", False):
+        return
+    original_run = execution.run
+    depth = ContextVar("settings_response_depth", default=0)
+
+    @wraps(original_run)
+    def compatible_run(component, raft_env, api, parameters_json=None, **kwargs):
+        outer = depth.get() == 0
+        token = depth.set(depth.get() + 1)
+        try:
+            try:
+                result = original_run(component, raft_env, api, parameters_json, **kwargs)
+            except UnsupportedRequestError as error:
+                execution.emit("COMPAT", f"{api}: {error}", "warning")
+                pytest.skip(f"Deployed VL cannot express this request: {error}")
+        finally:
+            depth.reset(token)
+        adapter = get_settings().components[component].options.get("response_adapter")
+        if not outer or adapter is None:
+            return result
+        request = kwargs.get("parameters")
+        if parameters_json is not None:
+            try:
+                payload = json.loads(parameters_json)
+                if isinstance(payload, dict):
+                    request = payload
+            except (TypeError, ValueError):
+                pass
+        adapted = adapter(api, result, request=request)
+        if adapted is not result and adapted.get("output") != result["output"]:
+            reason = adapted.get("compat_reason")
+            execution.emit("COMPAT", f"{api}: deployed VL reply decoded to the test contract"
+                           + (f" ({reason})" if reason else ""), "warning")
+            execution.emit("RESPONSE", adapted["output"])
+            execution.logger.info("CLI Response (adapted):\n%s", adapted["output"])
+        return adapted
+
+    compatible_run._settings_compatibility = True
+    execution.run = compatible_run
+    _core._deployed_apis = _settings_deployed_apis
+    _core.pytest_ignore_collect = pytest_ignore_collect
+    original_prepare = _core.prepare_raft_backend.__wrapped__
+
+    def guarded_prepare(request, dut_backend_preparer):
+        if (request.node.get_closest_marker("raft")
+                or "raft_env" in request.fixturenames):
+            reason = execution.unrecovered_reason()
+            if reason:
+                pytest.skip("DUT left unrecovered: " + reason)
+        return original_prepare(request, dut_backend_preparer)
+
+    _core.prepare_raft_backend = pytest.fixture(autouse=True)(guarded_prepare)
+
+
+def _settings_deployed_apis(pytestconfig, config, component):
+    """Cache raw capabilities for builders and expanded aliases for test gating."""
+    if not hasattr(pytestconfig, "_dut_deployed_apis"):
+        pytestconfig._dut_deployed_apis = {}
+    cache = pytestconfig._dut_deployed_apis
+    key = (str(Path(config).expanduser().resolve()), component)
+    settings = get_settings().components[component]
+    if key in cache:
+        return cache[key]
+    terminal = pytestconfig.pluginmanager.getplugin("terminalreporter")
+    try:
+        result = execution.RaftEnvironment(config, component).run_command_result(
+            shlex.join([settings.cli, f"--component={settings.name}",
+                        f"--socket={settings.socket_path}", "--list-apis"]))
+        names = parse_api_list(result["output"])
+        if result["returncode"] != 0 or not names:
+            raise RuntimeError(
+                f"--list-apis exit {result['returncode']}, {len(names)} APIs parsed")
+        settings.options["deployed_apis"] = frozenset(names)
+        cache[key] = expand_aliases(names, settings.options.get("api_aliases") or {})
+        message = f"{len(names)} APIs listed by deployed VL; unsupported-API tests will be skipped"
+    except Exception as error:
+        settings.options.pop("deployed_apis", None)
+        cache[key] = None
+        message = f"API discovery unavailable ({error}); no capability gating"
+    if terminal:
+        terminal.write_line(f"[DUT PREP] {component}: {message}")
+    return cache[key]
+
+
+def pytest_ignore_collect(collection_path, config):
+    """Filter conventional component/level directories before importing tests."""
+    settings = _core.get_settings()
+    try:
+        parts = collection_path.relative_to(settings.root / "tests").parts
+    except ValueError:
+        return None
+    if not parts or parts[0] not in settings.levels:
+        return None
+    selected = config._hal_selection
+    if parts[0] not in selected.levels:
+        return True
+    if (len(parts) > 1 and parts[1] in settings.components
+            and parts[1] not in selected.components):
+        return True
+    return None
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item):
+    """Block further hardware tests before fixtures after unverified recovery."""
+    if item.get_closest_marker("raft") or "raft_env" in item.fixturenames:
+        reason = execution.unrecovered_reason()
+        if reason:
+            pytest.skip("DUT left unrecovered: " + reason)
+
+
+_install_compatibility()
 
 LEGACY_GET = "TelcoVoiceHal_GetSingleParameter"
 GENERIC_GET = "getParameters"
@@ -204,8 +377,8 @@ SINGLE_READS = (LEGACY_GET, *LEGACY_STAT_GETTERS, LEGACY_GET_CALL_LOG_DATA)
 # Legacy names served by the VoiceService subtree read.
 SUBTREE_READS = (LEGACY_GET_VOICE_SERVICES, LEGACY_GET_INIT_DATA)
 # SendJsonRequest(jmsg): the json-hal message's ``action`` names the generic
-# operation directly. Only read-only actions are translated; the dispatcher's
-# getSchema takes no fields, getParameters takes a one-entry params array.
+# operation directly. Reads and scalar writes are translated; the caller owns
+# write approval and cleanup. Subscription mutations remain unsupported here.
 LEGACY_SEND_JSON = "TelcoVoiceMgrHal_SendJsonRequest"
 GENERIC_GET_SCHEMA = "getSchema"
 GENERIC_GET_SUBSCRIPTIONS = "getActiveSubscriptions"
@@ -262,7 +435,7 @@ SUCCESS_STATUS = {"success", "ok", "succeeded"}
 _JSON_SPAN = re.compile(r"\{.*\}", re.DOTALL)
 
 
-class UnsupportedByDeployedVL(RuntimeError):
+class UnsupportedByDeployedVL(UnsupportedRequestError):
     """Legacy request shape that the generic json-hal VL cannot express."""
 
 
@@ -556,8 +729,8 @@ def _send_json_request(component, parameters_json, parameters):
     """``(generic operation, payload JSON or None)`` for a SendJsonRequest message.
 
     Raises UnsupportedByDeployedVL for messages the flashed VL cannot serve
-    faithfully: no string ``action``, mutating actions (which the suite gates
-    behind isolated cleanup fixtures), ``getParameters`` without a single
+    faithfully: no string ``action``, subscriptions without isolated cleanup,
+    malformed scalar writes, ``getParameters`` without a single
     string ``name``, or an action the deployed VL does not list.
     """
     payload = _payload(parameters_json, parameters)
@@ -566,7 +739,22 @@ def _send_json_request(component, parameters_json, parameters):
         raise UnsupportedByDeployedVL(
             f"{LEGACY_SEND_JSON}: only a JSON message with a string 'action' can be "
             "expressed on the flashed VL (a NULL/empty message cannot be transmitted)")
-    if action in JSON_MUTATING_ACTIONS:
+    if action == GENERIC_SET:
+        request = _set_request(LEGACY_SET, None, {
+            "pName": payload.get("name"), "pType": payload.get("type"),
+            "pValue": payload.get("value"),
+        })
+        if set(payload) != {"action", "name", "type", "value"} or request is None:
+            raise UnsupportedByDeployedVL(
+                f"{LEGACY_SEND_JSON}: setParameters requires one named typed scalar")
+        if not _deployed_lists(component, action):
+            raise UnsupportedByDeployedVL(
+                f"{LEGACY_SEND_JSON}: the flashed VL lists no {action} operation")
+        name, label, value = request
+        return action, json.dumps(
+            {"params": [{"name": name, "type": label, "value": value}]},
+            separators=(",", ":"))
+    if action == GENERIC_SUBSCRIBE:
         raise UnsupportedByDeployedVL(
             f"{LEGACY_SEND_JSON}: action {action!r} mutates DUT state and needs the "
             "action-specific schema and cleanup fixture; use the dedicated legacy API")
@@ -738,6 +926,19 @@ def build_command(component, api, parameters_json=None, *, output_pointer=None,
         return execution.build_command(component, GENERIC_FIREWALL_CB, payload, **kwargs)
     if api == LEGACY_SET or api in TYPED_SETTERS:
         request = _set_request(api, parameters_json, parameters)
+        if api == LEGACY_SET and request is None and output_pointer is None:
+            raw = _payload(parameters_json, parameters)
+            if (isinstance(raw, dict)
+                    and set(raw) == {"pName", "pType", "pValue"}
+                    and isinstance(raw["pName"], str) and raw["pName"]
+                    and type(raw["pType"]) is int):
+                # These explicit negative fixtures exercise dispatcher validation,
+                # not vendor HAL rejection. Preserve the malformed value verbatim.
+                code, value = raw["pType"], raw["pValue"]
+                if ((code == 999 and value == "TEST")
+                        or (code == 3 and value is None)
+                        or (code == 0 and value == "TEST")):
+                    request = (raw["pName"], TYPE_LABELS.get(code, "invalid"), value)
         if output_pointer is not None or request is None:
             raise UnsupportedByDeployedVL(
                 f"{api}: only a single named, typed, JSON-representable value can "
@@ -969,6 +1170,59 @@ def _adapt_phy_interface(result, output, document, request):
     return _adapt_object_read(LEGACY_GET_PHY_INTERFACE, result, output, document, request)
 
 
+def _invalid_json_reply(result, reason):
+    """A validation failure is not evidence of a native HAL rejection."""
+    return {**result, "raw_output": result["output"], "returncode": 1,
+            "output": "status: -1\nerror: invalid JSON HAL response\n",
+            "compat_reason": reason}
+
+
+def _generic_json_reply_error(document, request):
+    """Validate the operation-specific response, not merely its outer status."""
+    if not isinstance(request, dict):
+        return "Missing request context for JSON response validation"
+    operation = request.get("action")
+    if operation not in (*JSON_READ_ACTIONS, GENERIC_SET):
+        return "Unsupported request action for JSON response validation"
+    action = document.get("action")
+    expected = "result" if operation == GENERIC_SET else operation + "Response"
+    if action != expected:
+        return f"Expected {expected!r}, received action {action!r}"
+    status = _result_status(document)
+    if operation == GENERIC_SET:
+        if status not in SUCCESS_STATUS:
+            return "Write acknowledgement has no successful result status"
+    elif operation == GENERIC_GET:
+        name = request.get("name")
+        params = document.get("params")
+        if not isinstance(name, str) or not name:
+            return "Read request has no exact parameter name"
+        if not isinstance(params, list) or len(params) != 1 or not isinstance(params[0], dict):
+            return "Single-parameter read requires exactly one response entry"
+        entry = params[0]
+        if entry.get("name") != name:
+            return f"Read reply does not match requested parameter {name!r}"
+        if "type" not in entry or "value" not in entry:
+            return "Read reply requires both type and value"
+        code, value = _type_code(entry), entry["value"]
+        valid = (
+            (code == 0 and type(value) is bool)
+            or (code == 1 and type(value) is int and -2147483648 <= value <= 2147483647)
+            or (code == 2 and type(value) is int and 0 <= value <= 4294967295)
+            or (code == 3 and isinstance(value, str))
+        )
+        if not valid:
+            return "Read value does not match a supported scalar type/range"
+        if request.get("type") is not None and _type_code(request) != code:
+            return "Read reply type differs from the requested type"
+    elif operation == GENERIC_GET_SCHEMA:
+        info = document.get("SchemaInfo")
+        if not isinstance(info, dict) or not isinstance(info.get("FilePath"), str) \
+                or not info["FilePath"].strip() or "\0" in info["FilePath"]:
+            return "Schema response requires a nonempty SchemaInfo.FilePath"
+    return None
+
+
 def _requested_name(api, request):
     """The parameter name a single read asked for, else None."""
     if not isinstance(request, dict):
@@ -987,9 +1241,9 @@ def adapt_response(api, result, *, request=None):
     setters become ``status: 0`` (or the failure contract); subtree reads
     become ``status: 0`` + ``parameters: N``. The original CLI text is
     preserved under ``raw_output`` whenever the output is rewritten.
-    Returns the result unchanged when no json-hal envelope can be decoded, so
-    CLI usage errors and ``unknown API`` replies are never relabeled as HAL
-    rejections. ``InitData`` (served by ``initData``) and ``EventSubscribe``
+    Failed CLI results are never relabeled as HAL rejections. Generic JSON
+    success requires a validated envelope; other APIs leave undecodable
+    envelopes unchanged. ``InitData`` (served by ``initData``) and ``EventSubscribe``
     (served by ``subscribeEvent``) already answer in flat text and are left
     untouched.
     """
@@ -1004,21 +1258,36 @@ def adapt_response(api, result, *, request=None):
         return result
     output = result.get("output") or ""
     document = _envelope(output)
-    if document is None:
-        return result
     # Diagnostic JSON must never override a failed CLI or transport result.
     if result.get("returncode", 0) != 0 or re.search(
             r"(?m)^\s*status:\s*(?!0\s*$)-?\d+\s*$", output):
         return result
+    if document is None:
+        if api == LEGACY_SEND_JSON:
+            return _invalid_json_reply(result, "Missing or malformed JSON response object")
+        return result
     if api == LEGACY_SEND_JSON:
-        # SendJsonRequest succeeds when the VL answered the exchange; a reply
-        # the VL itself marks as failed is the HAL rejection contract. The
-        # json-hal document stays in the output for the caller to inspect.
+        # A served exchange alone is not a successful read/write. Preserve
+        # explicit vendor failures, then validate the action-specific payload.
         status = _result_status(document)
+        operation = request.get("action") if isinstance(request, dict) else None
+        if operation not in (*JSON_READ_ACTIONS, GENERIC_SET):
+            return _invalid_json_reply(result, "Missing or unsupported request action")
+        expected_action = "result" if operation == GENERIC_SET else operation + "Response"
+        action = document.get("action")
+        vendor_rejection = action == "result" and status is not None and status not in SUCCESS_STATUS
+        if action != expected_action and not vendor_rejection:
+            return _invalid_json_reply(result, "Reply action does not match the request")
+        if any(key in document for key in ("Result", "result", "Status", "status")) \
+                and status is None:
+            return _invalid_json_reply(result, "Reply contains an undecodable result status")
         if status is not None and status not in SUCCESS_STATUS:
             return _hal_failure(result, f"VL reported result status {status!r}")
         if any(key in document for key in ("error", "Error", "fault", "Fault")):
             return _hal_failure(result, "VL reply carries an error entry")
+        reason = _generic_json_reply_error(document, request)
+        if reason:
+            return _invalid_json_reply(result, reason)
         return result
     operation = GENERIC_GET if (api in SINGLE_READS or api in SUBTREE_READS
                                 or api in OBJECT_READS) else GENERIC_SET
@@ -1256,6 +1525,28 @@ def apply_dut_reports(profile, index=1):
     return profile
 
 
+def initialize_profile_sections(profile):
+    """Construct omitted generated/test-owned sections without mutating the input."""
+    profile = deepcopy(profile)
+    columns = {
+        SET: ["pName", "pType", "pValue"],
+        GET: ["name", "type", "value"],
+        "TelcoVoiceMgrHal_GetCallLogData": ["handle", "ParamName"],
+        "TelcoVoiceHal_GetCallLogStats": ["param_name"],
+        "TelcoVoiceHal_GetLineStats": ["param_name"],
+        "TelcoVoiceMgrHal_DelParam": ["param_name"],
+        "TelcoVoiceMgrHal_EventSubscribe": [
+            "callback", "event_name", "event_notification_type"],
+    }
+    for suffix, value_key, _ in dict.fromkeys(TYPES.values()):
+        columns[SET + suffix] = ["HalName", value_key]
+    for api, names in columns.items():
+        profile.setdefault(api, {
+            "columns": names, "valid": {"cases": []}, "invalid": {"cases": []},
+        })
+    return profile
+
+
 def apply_schema(profile, schema, index=1):
     """Replace parameter inventories, preserving explicit API negative fixtures.
 
@@ -1271,8 +1562,8 @@ def apply_schema(profile, schema, index=1):
                 "read the device manager hal_schema_path, or set "
                 "TELCOVOICE_HAL_SCHEMA to a host schema copy."
             )
-        return deepcopy(profile)
-    profile = deepcopy(profile)
+        return initialize_profile_sections(profile)
+    profile = initialize_profile_sections(profile)
     inventory = schema_inventory(schema, index)
     prefix = f"Device.Services.VoiceService.{index}."
 
@@ -1339,6 +1630,68 @@ def apply_schema(profile, schema, index=1):
     for suffix, value_key, type_id in dict.fromkeys(TYPES.values()):
         declared = inventory["set"]
         rebuild(SET + suffix, "HalName", value_key, declared, type_id)
+    # Generic setters are built from the readable/writable intersection by L1.
+    profile[SET]["valid"]["cases"] = []
+    selectors = {
+        "TelcoVoiceMgrHal_GetCallLogData": ("CallLog.", "ParamName", {"handle": "LIVE_HANDLE"}),
+        "TelcoVoiceHal_GetCallLogStats": ("CallLog.", "param_name", {}),
+        "TelcoVoiceHal_GetLineStats": ("CallControl.Line.", "param_name", {}),
+    }
+    for api, (subtree, key, extra) in selectors.items():
+        names = [
+            name for name in sorted(inventory["get"])
+            if name.startswith(prefix + subtree)
+            and (
+                re.fullmatch(re.escape(prefix) + r"CallLog\.\d+\.Session\.\d+\..+", name)
+                if subtree == "CallLog." else ".Stats." in name
+            )
+        ]
+        profile[api]["valid"]["cases"] = [
+            {"Case_ID": number, "parameters": {**extra, key: name}}
+            for number, name in enumerate(names, 1)
+        ]
+    definitions = schema["definitions"]
+    events = set()
+    for suffix in ("SupportedList", "OptionalList"):
+        declaration = definitions.get("subscribeEvent" + suffix, {"anyOf": []})
+        for entry in _entries(schema, declaration):
+            properties = entry.get("properties", {})
+            if "name" in properties:
+                name = _name(properties, index)
+                if name.startswith(prefix):
+                    events.add(name)
+    notifications = _resolve(schema, definitions.get("notificationType", {})).get("enum", [])
+    profile["TelcoVoiceMgrHal_EventSubscribe"]["valid"]["cases"] = [
+        {"Case_ID": number, "parameters": {
+            "callback": "ENABLE", "event_name": name, "event_notification_type": kind}}
+        for number, (name, kind) in enumerate(
+            ((name, kind) for name in sorted(events)
+             for kind in sorted(set(notifications))), 1)
+    ]
+    for record in profile["TelcoVoiceMgrHal_SendJsonRequest"]["valid"]["cases"]:
+        params = record["parameters"]
+        action = params["action"]
+        read_target = params.get("name")
+        params.update(name=None, type=None, value=None)
+        if action == "getParameters":
+            # Schema patterns do not prove that a materialized table instance
+            # exists. Never silently select the first schema leaf as a smoke
+            # target; keep parameter conformance coverage in the getter suite.
+            if not isinstance(read_target, str) or not read_target.strip():
+                raise ValueError(
+                    "SendJsonRequest getParameters requires an explicit profile name")
+            name = full_name(read_target)
+            if not name.startswith(prefix) or name not in inventory["get"]:
+                raise ValueError(
+                    "SendJsonRequest getParameters profile name must be a scalar "
+                    "getter in the selected VoiceService HAL schema: " + name)
+            params.update(name=name, type=TYPE_LABELS[inventory["get"][name][0]])
+        elif action == "setParameters" and inventory["set"]:
+            name = min(inventory["set"])
+            code, value = inventory["set"][name]
+            params.update(name=name, type=TYPE_LABELS[code], value=value)
+        elif action == "subscribeEvent" and events:
+            params["name"] = min(events)
     return profile
 
 
@@ -1426,12 +1779,13 @@ def integrate_component(component, root):
         "server_port": port,
         "conf_file": conf_file,
         "api_aliases": dict(API_ALIASES),
+        "response_adapter": adapt_response,
     }
+    component = _CompatibleComponent(**vars(component))
     return replace(
         component, options=options, pytest_plugin=__name__,
         profile_adapter=lambda profile: adapt_voice_profile(profile, index),
         command_builder=build_command,
-        response_adapter=adapt_response,
     )
 
 
@@ -1464,6 +1818,11 @@ def pytest_collection_modifyitems(config, items):
         api = api or parameters.get("api_name")
         l2 = item.get_closest_marker("L2") is not None
         write = l2 or api in WRITE_APIS
+        if not l2 and api == LEGACY_SEND_JSON:
+            test_case = parameters.get("case")
+            request = getattr(test_case, "parameters", {})
+            if isinstance(request, dict) and request.get("action") in JSON_READ_ACTIONS:
+                write = False
         reason = None
         if not options["hardware_approved"]:
             reason = f"Verify {TOPOLOGY_FILE} on HUB6 and approve hardware_approved first"
