@@ -1,0 +1,176 @@
+#define _POSIX_C_SOURCE 200809L
+#include "vl_generic.h"
+#include "vl_common.h"
+#include <errno.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+static void usage(const char *program)
+{
+    printf("Usage: %s [--component=telcovoice] --socket=PATH "
+           "(--api=NAME [--FIELD=VALUE ...] [--json=JSON] | --list-apis) "
+           "[--timeout=SECONDS]\n"
+           "Direct JSON HAL actions: init, terminate, getParameters, setParameters,\n"
+           "getSchema, subscribeEvent, getEvents, clearEvents.\n"
+           "Parameterized actions require --json; get/set use a params array.\n"
+           "Server config: TELCOVOICE_JSON_HAL_CONFIG (default manager config).\n"
+           "--timeout: 1..%d seconds, default %d seconds.\n"
+           "Exit: 0 success, 1 HAL/transport failure, 2 invalid request.\n",
+           program, VL_MAX_RESPONSE_TIMEOUT_S, VL_RESPONSE_TIMEOUT_MS / 1000);
+}
+
+static int token(const char *s)
+{
+    return *s && !strpbrk(s, " \t\r\n");
+}
+
+static int append(unsigned char *request, size_t *used, const char *s)
+{
+    size_t length = strlen(s);
+    if (!token(s) || *used + length + 2 > VL_MAX_PAYLOAD)
+        return -1;
+    if (*used > 1)
+        request[(*used)++] = ' ';
+    memcpy(request + *used, s, length + 1);
+    *used += length;
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    const char *path = NULL;
+    const char *api_name = NULL, *json = NULL, *timeout = NULL, *component = NULL;
+    struct { const char *name; const char **value; } options[] = {
+        {"--component", &component}, {"--socket", &path},
+        {"--api", &api_name}, {"--json", &json}, {"--timeout", &timeout}
+    };
+    unsigned char request[VL_MAX_PAYLOAD] = {VL_REQ_HAL, 0};
+    static unsigned char response[VL_MAX_RESPONSE];
+    size_t used = 1, j;
+    uint32_t size;
+    int64_t response_timeout_ms = VL_RESPONSE_TIMEOUT_MS;
+    int i, fd, listing = 0, fields = 0;
+    for (i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--help")) {
+            usage(argv[0]);
+            return 0;
+        }
+        for (j = 0; j < sizeof(options) / sizeof(options[0]); ++j) {
+            size_t n = strlen(options[j].name);
+            const char *value;
+            if (strncmp(argv[i], options[j].name, n) ||
+                (argv[i][n] && argv[i][n] != '='))
+                continue;
+            if (*options[j].value) {
+                fprintf(stderr, "Duplicate routing/API/JSON/timeout option\n");
+                return 2;
+            }
+            if (argv[i][n] == '=')
+                value = argv[i] + n + 1;
+            else if (++i < argc)
+                value = argv[i];
+            else {
+                fprintf(stderr, "Option requires a value\n");
+                return 2;
+            }
+            if (options[j].value != &json &&
+                (!*value || !strncmp(value, "--", 2))) {
+                fprintf(stderr, "Option requires a nonempty value\n");
+                return 2;
+            }
+            *options[j].value = value;
+            break;
+        }
+        if (j < sizeof(options) / sizeof(options[0]))
+            continue;
+        if (!strcmp(argv[i], "--magic") ||
+            !strncmp(argv[i], "--magic=", sizeof("--magic=") - 1) ||
+            !strcmp(argv[i], "--api-option") ||
+            !strncmp(argv[i], "--api-option=", sizeof("--api-option=") - 1)) {
+            fprintf(stderr, "--magic and --api-option are not supported\n");
+            return 2;
+        }
+        if (!strcmp(argv[i], "--list-apis")) {
+            if (listing++) {
+                fprintf(stderr, "Duplicate --list-apis\n");
+                return 2;
+            }
+            continue;
+        }
+        if (append(request, &used, argv[i]) < 0) {
+            fprintf(stderr, "Command arguments must be nonempty tokens without whitespace and fit the request\n");
+            return 2;
+        }
+        fields = 1;
+    }
+    if (!path ||
+        (listing ? (api_name || json || fields) : !api_name) ||
+        (api_name && !token(api_name)) || (json && fields)) {
+        usage(argv[0]);
+        return 2;
+    }
+    if (component && strcmp(component, TELCOVOICE_VL_COMPONENT)) {
+        fprintf(stderr, "--component must be %s\n", TELCOVOICE_VL_COMPONENT);
+        return 2;
+    }
+    if (timeout) {
+        char *end;
+        long seconds;
+        errno = 0;
+        seconds = strtol(timeout, &end, 10);
+        if (errno || *end || seconds < 1 || seconds > VL_MAX_RESPONSE_TIMEOUT_S) {
+            fprintf(stderr, "--timeout must be an integer between 1 and %d seconds\n",
+                    VL_MAX_RESPONSE_TIMEOUT_S);
+            return 2;
+        }
+        response_timeout_ms = (int64_t)seconds * 1000;
+    }
+    if (json) {
+        int length = snprintf((char *)request + 1, sizeof(request) - 1,
+                              "%s\n%s", api_name, json);
+        if (length < 0 || (size_t)length >= sizeof(request) - 1) {
+            fprintf(stderr, "JSON request too large\n");
+            return 2;
+        }
+        request[0] = VL_REQ_HAL_JSON;
+        used = (size_t)length + 1;
+    } else if (listing) {
+        if (append(request, &used, "--list-apis") < 0)
+            return 2;
+    } else if (append(request, &used, "--api") < 0 ||
+               append(request, &used, api_name) < 0) {
+        fprintf(stderr, "Request too large\n");
+        return 2;
+    }
+    fd = vl_connect(path);
+    if (fd < 0) {
+        perror("Connect to VL");
+        return 1;
+    }
+    if (vl_send_frame(fd, TELCOVOICE_VL_MAGIC, VL_MSG_REQUEST, request,
+                      (uint32_t)used + 1) < 0 ||
+        vl_recv_frame_timeout(fd, TELCOVOICE_VL_MAGIC, VL_MSG_RESPONSE, response,
+                              sizeof(response), &size, response_timeout_ms) < 0) {
+        perror("VL exchange");
+        close(fd);
+        return 1;
+    }
+    close(fd);
+    if (size < 2 || response[size - 1] != '\0' ||
+        memchr(response + 1, '\0', size - 2) ||
+        response[0] > VL_HAL_ERROR) {
+        fprintf(stderr, "Invalid server response\n");
+        return 1;
+    }
+    printf("Response received (%u bytes)\n", (unsigned int)size);
+    if (size > 2) {
+        printf("\n=== RESPONSE ===\n");
+        fwrite(response + 1, 1, size - 2, stdout);
+        printf("\n=== END ===\n\n");
+    }
+    if (response[0] == VL_INVALID_REQUEST)
+        return 2;
+    return response[0] == VL_OK ? 0 : 1;
+}
